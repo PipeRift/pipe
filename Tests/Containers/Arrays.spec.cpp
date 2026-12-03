@@ -1070,39 +1070,39 @@ P_SPEC("Containers.BitArray", []()
 			const BitArray negged = ~a;
 
 			// a & b: only bit 0 is set in both
-			Expect(anded.IsSet(0)).ToBeTrue();
-			Expect(anded.IsSet(1)).ToBeFalse();
-			Expect(anded.IsSet(2)).ToBeFalse();
-			Expect(anded.IsSet(3)).ToBeFalse();
+			Expect(anded.IsTrue(0)).ToBeTrue();
+			Expect(anded.IsTrue(1)).ToBeFalse();
+			Expect(anded.IsTrue(2)).ToBeFalse();
+			Expect(anded.IsTrue(3)).ToBeFalse();
 
 			// a | b: all bits set
-			Expect(ored.IsSet(0)).ToBeTrue();
-			Expect(ored.IsSet(1)).ToBeTrue();
-			Expect(ored.IsSet(2)).ToBeTrue();
-			Expect(ored.IsSet(3)).ToBeFalse();
+			Expect(ored.IsTrue(0)).ToBeTrue();
+			Expect(ored.IsTrue(1)).ToBeTrue();
+			Expect(ored.IsTrue(2)).ToBeTrue();
+			Expect(ored.IsTrue(3)).ToBeFalse();
 
 			// a ^ b: bits 1 and 2 differ
-			Expect(xored.IsSet(0)).ToBeFalse();
-			Expect(xored.IsSet(1)).ToBeTrue();
-			Expect(xored.IsSet(2)).ToBeTrue();
-			Expect(xored.IsSet(3)).ToBeFalse();
+			Expect(xored.IsTrue(0)).ToBeFalse();
+			Expect(xored.IsTrue(1)).ToBeTrue();
+			Expect(xored.IsTrue(2)).ToBeTrue();
+			Expect(xored.IsTrue(3)).ToBeFalse();
 
 			// ~a: all bits flipped
-			Expect(negged.IsSet(0)).ToBeFalse();
-			Expect(negged.IsSet(1)).ToBeFalse();
-			Expect(negged.IsSet(2)).ToBeTrue();
-			Expect(negged.IsSet(3)).ToBeTrue();
+			Expect(negged.IsTrue(0)).ToBeFalse();
+			Expect(negged.IsTrue(1)).ToBeFalse();
+			Expect(negged.IsTrue(2)).ToBeTrue();
+			Expect(negged.IsTrue(3)).ToBeTrue();
 
 			// Compound operations
 			BitArray compound = a;
 			compound &= b;
-			Expect(compound.IsSet(0)).ToBeTrue();
-			Expect(compound.IsSet(1)).ToBeFalse();
+			Expect(compound.IsTrue(0)).ToBeTrue();
+			Expect(compound.IsTrue(1)).ToBeFalse();
 			compound |= b;
-			Expect(compound.IsSet(2)).ToBeTrue();
+			Expect(compound.IsTrue(2)).ToBeTrue();
 			compound ^= b;
-			Expect(compound.IsSet(0)).ToBeFalse();
-			Expect(compound.IsSet(2)).ToBeFalse();
+			Expect(compound.IsTrue(0)).ToBeFalse();
+			Expect(compound.IsTrue(2)).ToBeFalse();
 		});
 
 		It("Can bitwise operate with different sizes", []()
@@ -1112,11 +1112,11 @@ P_SPEC("Containers.BitArray", []()
 
 			const BitArray anded = big & small;
 			Expect(anded.Size()).ToEqual(1);
-			Expect(anded.IsSet(0)).ToBeFalse();
+			Expect(anded.IsTrue(0)).ToBeFalse();
 
 			const BitArray ored = big | small;
 			Expect(ored.Size()).ToEqual(1);    // Sized to the smallest operand
-			Expect(ored.IsSet(0)).ToBeTrue();
+			Expect(ored.IsTrue(0)).ToBeTrue();
 
 			// Only whole words are operated on. Bits past the smallest word count
 			// keep their value. Bits within a cleared word are cleared with it.
@@ -1124,10 +1124,51 @@ P_SPEC("Containers.BitArray", []()
 			large.Resize(40, true);
 			large &= small;    // small has a single (zeroed) word
 			Expect(large.Size()).ToEqual(40);
-			Expect(large.IsSet(0)).ToBeFalse();
-			Expect(large.IsSet(31)).ToBeFalse();    // Same word as bit 0
-			Expect(large.IsSet(32)).ToBeTrue();     // Next word, unaffected
-			Expect(large.IsSet(39)).ToBeTrue();
+			Expect(large.IsTrue(0)).ToBeFalse();
+			Expect(large.IsTrue(31)).ToBeFalse();    // Same word as bit 0
+			Expect(large.IsTrue(32)).ToBeTrue();     // Next word, unaffected
+			Expect(large.IsTrue(39)).ToBeTrue();
+		});
+
+		It("Finds the next and previous set bit", []()
+		{
+			const BitArray bits{false, true, false, false, true};
+
+			Expect(bits.FindNextTrue(0)).ToEqual(1);
+			Expect(bits.FindNextTrue(1)).ToEqual(4);
+			Expect(bits.FindNextTrue(4)).ToEqual(NO_INDEX);
+			Expect(bits.FindNextTrue(NO_INDEX)).ToEqual(1);
+
+			Expect(bits.FindPrevTrue(5)).ToEqual(4);
+			Expect(bits.FindPrevTrue(4)).ToEqual(1);
+			Expect(bits.FindPrevTrue(1)).ToEqual(NO_INDEX);
+			Expect(bits.FindPrevTrue(0)).ToEqual(NO_INDEX);
+		});
+
+		It("Finds set bits across words", []()
+		{
+			BitArray bits;
+			bits.Resize(40, false);
+			bits.SetTrue(33);
+
+			Expect(bits.FindNextTrue(31)).ToEqual(33);
+			Expect(bits.FindPrevTrue(40)).ToEqual(33);
+			Expect(bits.FindNextTrue(33)).ToEqual(NO_INDEX);
+			Expect(bits.FindPrevTrue(33)).ToEqual(NO_INDEX);
+		});
+
+		It("Wraps when searching next and previous set bits", []()
+		{
+			const BitArray bits{true, false, false, true, false};
+
+			Expect(bits.FindNextTrueWrap(0)).ToEqual(3);
+			Expect(bits.FindNextTrueWrap(3)).ToEqual(0);
+			Expect(bits.FindPrevTrueWrap(0)).ToEqual(3);
+			Expect(bits.FindPrevTrueWrap(3)).ToEqual(0);
+
+			const BitArray empty;
+			Expect(empty.FindNextTrueWrap(0)).ToEqual(NO_INDEX);
+			Expect(empty.FindPrevTrueWrap(0)).ToEqual(NO_INDEX);
 		});
 	});
 });

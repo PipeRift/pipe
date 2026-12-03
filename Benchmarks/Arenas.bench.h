@@ -27,6 +27,7 @@ void RunArenasBenchmarks()
 		{
 			p::HeapArena arenat;
 			p::Arena& arena{arenat};
+			const_cast<p::MemoryStats*>(arenat.GetStats())->detectLeaks = false;    // allocates without freeing
 			consecutiveAlloc.run("HeapArena", [&arena]
 			{
 				ankerl::nanobench::doNotOptimizeAway(arena.Alloc(16));
@@ -54,6 +55,7 @@ void RunArenasBenchmarks()
 		{
 			p::BestFitArena arenat{100 * p::Memory::MB};
 			p::Arena& arena{arenat};
+			const_cast<p::MemoryStats*>(arenat.GetStats())->detectLeaks = false;    // allocates without freeing
 			consecutiveAlloc.run("BestFitArena", [&arena]
 			{
 				ankerl::nanobench::doNotOptimizeAway(arena.Alloc(16));
@@ -63,6 +65,7 @@ void RunArenasBenchmarks()
 		{
 			p::BestFitArena arenat{100 * p::Memory::MB};
 			p::Arena& arena{arenat};
+			const_cast<p::MemoryStats*>(arenat.GetStats())->detectLeaks = false;    // allocates without freeing
 			consecutiveAlloc.run("BigBestFitArena", [&arena]
 			{
 				arena.Alloc(16);

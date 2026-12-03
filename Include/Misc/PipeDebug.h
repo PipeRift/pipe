@@ -1237,50 +1237,53 @@ namespace p
 			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
 			const bool visible = ImGui::Begin(label, open, flags | ImGuiWindowFlags_MenuBar);
 			ImGui::PopStyleVar();
-			if (visible)
+			if (!visible)
 			{
-				if (ImGui::BeginMenuBar())
-				{
-					if (ImGui::BeginMenu("Settings"))
-					{
-						ImGui::SeparatorText("View");
-						if (ImGui::MenuItem("List", nullptr, ecsDbg.drawAsList))
-						{
-							ecsDbg.drawAsList = true;
-						}
-						if (ImGui::MenuItem("Tree", nullptr, !ecsDbg.drawAsList))
-						{
-							ecsDbg.drawAsList = false;
-						}
-						ImGui::SeparatorText("Layout");
-						if (ImGui::MenuItem("Reset Layout"))
-						{
-							ecsDbg.resetLayout = true;
-						}
-						ImGui::EndMenu();
-					}
-					ImGui::EndMenuBar();
-				}
-
-				ImGuiID dockspaceId = ImGui::GetID(label);
-				if (ecsDbg.resetLayout || ImGui::DockBuilderGetNode(dockspaceId) == 0)
-				{
-					ecsDbg.resetLayout = false;
-					// Clear any preexisting layouts associated with the ID we just chose
-					ImGui::DockBuilderRemoveNode(dockspaceId);
-					ImGui::DockBuilderAddNode(dockspaceId, ImGuiDockNodeFlags_KeepAliveOnly);
-
-					ImGui::DockBuilderSplitNode(
-					    dockspaceId, ImGuiDir_Right, 0.4f, &ecsDbg.rightDockId, &ecsDbg.leftDockId);
-
-					ImGui::DockBuilderGetNode(ecsDbg.leftDockId)->LocalFlags |=
-					    ImGuiDockNodeFlags_AutoHideTabBar;
-					ImGui::DockBuilderFinish(dockspaceId);
-
-					refreshingLayout = true;
-				}
-				ImGui::DockSpace(dockspaceId, ImVec2{0.f, 0.f});
+				ImGui::End();
+				return;
 			}
+
+			if (ImGui::BeginMenuBar())
+			{
+				if (ImGui::BeginMenu("Settings"))
+				{
+					ImGui::SeparatorText("View");
+					if (ImGui::MenuItem("List", nullptr, ecsDbg.drawAsList))
+					{
+						ecsDbg.drawAsList = true;
+					}
+					if (ImGui::MenuItem("Tree", nullptr, !ecsDbg.drawAsList))
+					{
+						ecsDbg.drawAsList = false;
+					}
+					ImGui::SeparatorText("Layout");
+					if (ImGui::MenuItem("Reset Layout"))
+					{
+						ecsDbg.resetLayout = true;
+					}
+					ImGui::EndMenu();
+				}
+				ImGui::EndMenuBar();
+			}
+
+			ImGuiID dockspaceId = ImGui::GetID(label);
+			if (ecsDbg.resetLayout || ImGui::DockBuilderGetNode(dockspaceId) == 0)
+			{
+				ecsDbg.resetLayout = false;
+				// Clear any preexisting layouts associated with the ID we just chose
+				ImGui::DockBuilderRemoveNode(dockspaceId);
+				ImGui::DockBuilderAddNode(dockspaceId, ImGuiDockNodeFlags_KeepAliveOnly);
+
+				ImGui::DockBuilderSplitNode(
+				    dockspaceId, ImGuiDir_Right, 0.4f, &ecsDbg.rightDockId, &ecsDbg.leftDockId);
+
+				ImGui::DockBuilderGetNode(ecsDbg.leftDockId)->LocalFlags |=
+				    ImGuiDockNodeFlags_AutoHideTabBar;
+				ImGui::DockBuilderFinish(dockspaceId);
+
+				refreshingLayout = true;
+			}
+			ImGui::DockSpace(dockspaceId, ImVec2{0.f, 0.f});
 			ImGui::End();
 		}
 
@@ -1407,7 +1410,7 @@ namespace p
 	#ifdef IMGUI_HAS_DOCK
 		refreshingLayout = false;
 	#endif
-	}
+	}    // namespace details
 
 	bool IsInspectingId(const DebugECSContext& ecsDbg, Id id)
 	{
