@@ -609,6 +609,57 @@ namespace p
 #endif
 	}
 
+	/** @return number of trailing zero bits. Undefined for 0. */
+	P_API constexpr i32 CountTrailingZeros(u32 value)
+	{
+#if P_COMPILER_CLANG || P_COMPILER_GCC
+		return __builtin_ctz(value);
+#else
+		return CountBits((value & (0u - value)) - 1u);
+#endif
+	}
+
+	/** @return number of trailing zero bits. Undefined for 0. */
+	P_API constexpr i32 CountTrailingZeros(u64 value)
+	{
+#if P_COMPILER_CLANG || P_COMPILER_GCC
+		return __builtin_ctzll(value);
+#else
+		return CountBits((value & (0ull - value)) - 1ull);
+#endif
+	}
+
+	/** @return number of leading zero bits. Undefined for 0. */
+	P_API constexpr i32 CountLeadingZeros(u32 value)
+	{
+#if P_COMPILER_CLANG || P_COMPILER_GCC
+		return __builtin_clz(value);
+#else
+		value |= value >> 1;
+		value |= value >> 2;
+		value |= value >> 4;
+		value |= value >> 8;
+		value |= value >> 16;
+		return 32 - CountBits(value);
+#endif
+	}
+
+	/** @return number of leading zero bits. Undefined for 0. */
+	P_API constexpr i32 CountLeadingZeros(u64 value)
+	{
+#if P_COMPILER_CLANG || P_COMPILER_GCC
+		return __builtin_clzll(value);
+#else
+		value |= value >> 1;
+		value |= value >> 2;
+		value |= value >> 4;
+		value |= value >> 8;
+		value |= value >> 16;
+		value |= value >> 32;
+		return 64 - CountBits(value);
+#endif
+	}
+
 
 #pragma region Vectors
 	template<u32 size, Number T>

@@ -7,9 +7,9 @@ namespace p
 {
 	BitArray::BitArray(i32 newSize) : size(newSize), bits(CalculateDataSize(newSize)) {}
 	BitArray::BitArray(i32 newSize, bool value)
-	    : size(newSize), bits(((size - 1) >> 5) + 1, value ? 0xffffffff : 0x00000000)
+	    : size(newSize), bits(((size - 1) >> 6) + 1, value ? 0xffffffffffffffffull : 0ull)
 	{}
-	BitArray::BitArray(const u32* data, i32 newSize)
+	BitArray::BitArray(const u64* data, i32 newSize)
 	    : size{newSize}, bits(data, CalculateDataSize(newSize))
 	{}
 
@@ -23,9 +23,10 @@ namespace p
 	    : size(newSize), bits(arena, CalculateDataSize(newSize))
 	{}
 	BitArray::BitArray(Arena& arena, i32 newSize, bool value)
-	    : size(newSize), bits(arena, CalculateDataSize(newSize), value ? 0xffffffff : 0x00000000)
+	    : size(newSize)
+	    , bits(arena, CalculateDataSize(newSize), value ? 0xffffffffffffffffull : 0ull)
 	{}
-	BitArray::BitArray(Arena& arena, const u32* data, i32 newSize)
+	BitArray::BitArray(Arena& arena, const u64* data, i32 newSize)
 	    : size{newSize}, bits(arena, data, CalculateDataSize(newSize))
 	{}
 
@@ -61,46 +62,46 @@ namespace p
 	}
 
 	/** @return true if a bit is set */
-	bool BitArray::IsSet(i32 index) const
+	bool BitArray::IsTrue(i32 index) const
 	{
-		return bits[(index >> 5)] >> (index & 0x0000001f) & 0x00000001;
+		return bits[(index >> 6)] >> (index & 0x0000003f) & 0x00000001;
 	}
 
 	void BitArray::SetAllTrue()
 	{
-		FillBitArray(0xffffffff);
+		FillBitArray(~0ull);
 	}
 
 	void BitArray::SetAllFalse()
 	{
-		FillBitArray(0x00000000);
+		FillBitArray(0ull);
 	}
 
 	void BitArray::SetAll(bool value)
 	{
-		FillBitArray(value ? 0xffffffff : 0x00000000);
+		FillBitArray(value ? ~0ull : 0ull);
 	}
 
 	void BitArray::SetTrue(i32 index)
 	{
-		const u32 bitOffset = index & 0x0000001f;    // index % 32
-		bits[index >> 5] |= 0x00000001 << bitOffset;
+		const u64 bitOffset = index & 0x0000003f;    // index % 64
+		bits[index >> 6] |= 0x00000001ull << bitOffset;
 	}
 
 	void BitArray::SetFalse(i32 index)
 	{
-		const i32 bitOffset = index & 0x0000001f;    // index % 32
-		bits[index >> 5] &= ~(0x00000001 << bitOffset);
+		const i32 bitOffset = index & 0x0000003f;    // index % 64
+		bits[index >> 6] &= ~(0x00000001ull << bitOffset);
 	}
 
 	void BitArray::Set(i32 index, bool value)
 	{
-		const i32 bitOffset = index & 0x0000001f;    // index % 32
-		u32& word           = bits[index >> 5];
-		word                = (word & ~(1 << bitOffset)) | (u32(value) << bitOffset);
+		const i32 bitOffset = index & 0x0000003f;    // index % 64
+		u64& word           = bits[index >> 6];
+		word                = (word & ~(1ull << bitOffset)) | (u64(value) << bitOffset);
 	}
 
-	void BitArray::FillBitArray(u32 pattern)
+	void BitArray::FillBitArray(u64 pattern)
 	{
 		for (i32 i = 0; i < bits.Size(); ++i)
 		{
@@ -111,72 +112,19 @@ namespace p
 	void BitArray::Resize(i32 newSize, Shrink shouldShrink)
 	{
 		size = newSize;
-		bits.Resize(((newSize - 1) >> 5) + 1, shouldShrink);
+		bits.Resize(((newSize - 1) >> 6) + 1, shouldShrink);
 	}
 
 	void BitArray::Resize(i32 newSize, bool value, Shrink shouldShrink)
 	{
 		size = newSize;
-		bits.Resize(((newSize - 1) >> 5) + 1, value ? 0xffffffff : 0x00000000, shouldShrink);
+		bits.Resize(((newSize - 1) >> 6) + 1, value ? 0xffffffffffffffffull : 0ull, shouldShrink);
 	}
 
 	void BitArray::Clear()
 	{
 		size = 0;
 		bits.Clear();
-	}
-
-	i32 BitArray::GetNextSet(i32 index, bool loops) const
-	{
-		for (i32 i = index + 1; i < size; ++i)
-		{
-			if (IsSet(i))
-			{
-				return i;
-			}
-		}
-		if (loops)
-		{
-			for (i32 i = 0; i < index - 1; ++i)
-			{
-				if (IsSet(i))
-				{
-					return i;
-				}
-			}
-		}
-		return NO_INDEX;
-	}
-
-	i32 BitArray::GetPreviousSet(i32 index, bool loops) const
-	{
-		i32 i;
-		if (index != 0)
-		{
-			for (i = index - 1; i > 0; --i)
-			{
-				if (IsSet(i))
-				{
-					return i;
-				}
-			}
-			if (IsSet(0))
-			{
-				return 0;
-			}
-		}
-
-		if (loops)
-		{
-			for (i = size - 1; i > index; --i)
-			{
-				if (IsSet(i))
-				{
-					return i;
-				}
-			}
-		}
-		return NO_INDEX;
 	}
 
 	i32 BitArray::CountSetBits() const

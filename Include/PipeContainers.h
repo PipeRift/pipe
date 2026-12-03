@@ -15,6 +15,14 @@
 #include <initializer_list>
 #include <iterator>
 
+#if P_SIMD_X64_AVX2_NATIVE
+	#include <immintrin.h>
+#endif
+
+#if P_SIMD_ARM_NEON_NATIVE
+	#include <arm_neon.h>
+#endif
+
 
 namespace p
 {
@@ -1827,19 +1835,559 @@ namespace p
 #pragma endregion IArray Implementation
 
 
+#pragma region BitArray
+	namespace details
+	{
+		/** Per-byte popcount and in-byte bit positions packed as consecutive bytes. */
+		struct FByteLUT
+		{
+			u64 positions[256];
+		};
+
+		inline constexpr FByteLUT byteLUT = []()
+		{
+			FByteLUT table{};
+			for (i32 value = 0; value < 256; ++value)
+			{
+				u64 packed = 0;
+				u8 count   = 0;
+				for (i32 bit = 0; bit < 8; ++bit)
+				{
+					if ((value & (1 << bit)) != 0)
+					{
+						packed |= u64(bit) << (8 * count);
+						++count;
+					}
+				}
+				table.positions[value] = packed;
+			}
+			return table;
+		}();
+
+		/** Adds a byte index to all eight packed position bytes without carries. */
+		inline constexpr u64 byteOffsets[8] = {
+		    0x0000000000000000ull,
+		    0x0808080808080808ull,
+		    0x1010101010101010ull,
+		    0x1818181818181818ull,
+		    0x2020202020202020ull,
+		    0x2828282828282828ull,
+		    0x3030303030303030ull,
+		    0x3838383838383838ull,
+		};
+
+		/** Word-relative byte positions; an 8-byte store compacts them. */
+		inline i32 DecodeChunkPacked(u64 chunk, u8* out)
+		{
+			i32 written = 0;
+			for (i32 byteIndex = 0; byteIndex < 8; ++byteIndex)
+			{
+				const u32 byte   = u32(chunk >> (byteIndex * 8)) & 0xFFu;
+				const u64 packed = byteLUT.positions[byte] + byteOffsets[byteIndex];
+				memcpy(out + written, &packed, sizeof(packed));
+				written += CountBits(byte);
+			}
+			return written;
+		}
+
+#if P_SIMD_X64_AVX2_NATIVE
+		P_SIMD_X64_AVX2_TARGET inline i32 DecodeChunkAVX2(u64 chunk, i32 base, i32* out)
+		{
+			const __m256i baseVec = _mm256_set1_epi32(base);
+			i32 written           = 0;
+			for (i32 byteIndex = 0; byteIndex < 8; ++byteIndex)
+			{
+				const u32 byte = u32(chunk >> (byteIndex * 8)) & 0xFFu;
+				const __m128i packed =
+				    _mm_cvtsi64_si128(static_cast<long long>(byteLUT.positions[byte]));
+				const __m256i expanded =
+				    _mm256_add_epi32(_mm256_add_epi32(_mm256_cvtepu8_epi32(packed), baseVec),
+				        _mm256_set1_epi32(byteIndex * 8));
+				_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + written), expanded);
+				written += CountBits(byte);
+			}
+			return written;
+		}
+#endif
+
+#if P_SIMD_X64_AVX512_NATIVE
+		P_SIMD_X64_AVX512_TARGET inline i32 DecodeChunkAVX512(u64 chunk, i32 base, i32* out)
+		{
+			const __m512i lanes =
+			    _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+			const __m512i baseVec = _mm512_set1_epi32(base);
+			i32 written           = 0;
+			for (i32 quarter = 0; quarter < 4; ++quarter)
+			{
+				const u32 bits = u32(chunk >> (quarter * 16)) & 0xFFFFu;
+				if (bits != 0)
+				{
+					const __m512i indices =
+					    _mm512_add_epi32(lanes, _mm512_set1_epi32(quarter * 16));
+					const __m512i packed = _mm512_maskz_compress_epi32(
+					    __mmask16(bits), _mm512_add_epi32(indices, baseVec));
+					_mm512_storeu_si512(reinterpret_cast<__m512i*>(out + written), packed);
+					written += CountBits(bits);
+				}
+			}
+			return written;
+		}
+#endif
+
+		enum class EBitArraySIMD : u8
+		{
+			None,
+			AVX2,
+			AVX512,
+			NEON,
+		};
+
+		/** Emits the matching indices of one masked word, either order. */
+		template<EBitArraySIMD SIMD, bool Reverse, typename Fn>
+		P_FORCEINLINE void EmitChunk(u64 chunk, i32 base, Fn& fn)
+		{
+			if (chunk == 0)
+			{
+				return;
+			}
+
+			if (chunk == ~0ull)
+			{
+				if constexpr (Reverse)
+				{
+					for (i32 offset = 63; offset >= 0; --offset)
+					{
+						fn(base + offset);
+					}
+				}
+				else
+				{
+					for (i32 offset = 0; offset < 64; ++offset)
+					{
+						fn(base + offset);
+					}
+				}
+				return;
+			}
+
+#if P_SIMD_X64_AVX2_NATIVE
+			if constexpr (SIMD == EBitArraySIMD::AVX2)
+			{
+				alignas(16) i32 decoded[64];
+				const i32 written = DecodeChunkAVX2(chunk, base, decoded);
+				if constexpr (Reverse)
+				{
+					for (i32 i = written - 1; i >= 0; --i)
+					{
+						fn(decoded[i]);
+					}
+				}
+				else
+				{
+					for (i32 i = 0; i < written; ++i)
+					{
+						fn(decoded[i]);
+					}
+				}
+			}
+			else
+#endif
+#if P_SIMD_X64_AVX512_NATIVE
+			    if constexpr (SIMD == EBitArraySIMD::AVX512)
+			{
+				alignas(16) i32 decoded[64];
+				const i32 written = DecodeChunkAVX512(chunk, base, decoded);
+				if constexpr (Reverse)
+				{
+					for (i32 i = written - 1; i >= 0; --i)
+					{
+						fn(decoded[i]);
+					}
+				}
+				else
+				{
+					for (i32 i = 0; i < written; ++i)
+					{
+						fn(decoded[i]);
+					}
+				}
+			}
+			else
+#endif
+			{
+				alignas(16) u8 relative[64];
+				const i32 written = DecodeChunkPacked(chunk, relative);
+				if constexpr (Reverse)
+				{
+					for (i32 i = written - 1; i >= 0; --i)
+					{
+						fn(base + relative[i]);
+					}
+				}
+				else
+				{
+					for (i32 i = 0; i < written; ++i)
+					{
+						fn(base + relative[i]);
+					}
+				}
+			}
+		}
+
+		/**
+		 * Shared visitor body. Only the decode differs per ISA; mask, all-ones
+		 * fast path and callback loop are identical and stay inlineable.
+		 *
+		 * The tail mask is applied once, after the full-word loop, so the hot
+		 * loop has no end-of-array check.
+		 */
+		template<bool Expected, EBitArraySIMD SIMD, typename Fn>
+		void ForEachImpl(const u64* words, i32 size, Fn fn)
+		{
+			const i32 fullWords = size >> 6;
+			const i32 tailBits  = size & 63;
+
+			for (i32 word = 0; word < fullWords; ++word)
+			{
+				u64 chunk = words[word];
+				if constexpr (!Expected)
+				{
+					chunk = ~chunk;
+				}
+				EmitChunk<SIMD, false>(chunk, word << 6, fn);
+			}
+
+			if (tailBits)
+			{
+				// Bits past Size() are storage only; mask after any inversion.
+				u64 chunk = words[fullWords];
+				if constexpr (!Expected)
+				{
+					chunk = ~chunk;
+				}
+				chunk &= (1ull << tailBits) - 1ull;
+				EmitChunk<SIMD, false>(chunk, fullWords << 6, fn);
+			}
+		}
+
+		/** Resolves the path once per call, then runs the shared body. */
+		template<bool Expected, typename Fn>
+		void ForEach(const u64* words, i32 size, Fn fn)
+		{
+#if P_SIMD_X64_AVX512_NATIVE
+			if (HasCPUFeature(CPUFeature::X64_AVX512))
+			{
+				ForEachImpl<Expected, EBitArraySIMD::AVX512>(words, size, fn);
+			}
+			else
+#endif
+#if P_SIMD_X64_AVX2_NATIVE
+			    if (HasCPUFeature(CPUFeature::X64_AVX2))
+			{
+				ForEachImpl<Expected, EBitArraySIMD::AVX2>(words, size, fn);
+			}
+			else
+#endif
+			{
+				ForEachImpl<Expected, EBitArraySIMD::None>(words, size, fn);
+			}
+		}
+
+
+		/**
+		 * Reverse visitor: same body, descending order. The tail word goes first,
+		 * then full words from the end.
+		 */
+		template<bool Expected, EBitArraySIMD SIMD, typename Fn>
+		void ForEachReverseImpl(const u64* words, i32 size, Fn fn)
+		{
+			const i32 fullWords = size >> 6;
+			const i32 tailBits  = size & 63;
+
+			if (tailBits)
+			{
+				u64 chunk = words[fullWords];
+				if constexpr (!Expected)
+				{
+					chunk = ~chunk;
+				}
+				chunk &= (1ull << tailBits) - 1ull;
+				EmitChunk<SIMD, true>(chunk, fullWords << 6, fn);
+			}
+
+			for (i32 word = fullWords - 1; word >= 0; --word)
+			{
+				u64 chunk = words[word];
+				if constexpr (!Expected)
+				{
+					chunk = ~chunk;
+				}
+				EmitChunk<SIMD, true>(chunk, word << 6, fn);
+			}
+		}
+
+		/** Reverse dispatch: highest matching index first. */
+		template<bool Expected, typename Fn>
+		void ForEachReverse(const u64* words, i32 size, Fn fn)
+		{
+#if P_SIMD_X64_AVX512_NATIVE
+			if (HasCPUFeature(CPUFeature::X64_AVX512))
+			{
+				ForEachReverseImpl<Expected, EBitArraySIMD::AVX512>(words, size, fn);
+			}
+			else
+#endif
+#if P_SIMD_X64_AVX2_NATIVE
+			    if (HasCPUFeature(CPUFeature::X64_AVX2))
+			{
+				ForEachReverseImpl<Expected, EBitArraySIMD::AVX2>(words, size, fn);
+			}
+			else
+#endif
+			{
+				ForEachReverseImpl<Expected, EBitArraySIMD::None>(words, size, fn);
+			}
+		}
+
+		/** Three-step scalar bit spread, one byte at a time. */
+		inline void UnpackU64Fallback(u64 chunk, u8* out)
+		{
+			for (i32 byteIndex = 0; byteIndex < 8; ++byteIndex)
+			{
+				u64 spread = (chunk >> (byteIndex * 8)) & 0xFFull;
+				spread     = (spread | (spread << 28)) & 0x0000000F0000000Full;
+				spread     = (spread | (spread << 14)) & 0x0003000300030003ull;
+				spread     = (spread | (spread << 7)) & 0x0101010101010101ull;
+				memcpy(out + byteIndex * 8, &spread, sizeof(spread));
+			}
+		}
+
+#if P_SIMD_X64_AVX2_NATIVE
+		/** One broadcast, then each pshufb spreads four bytes into 32. */
+		P_SIMD_X64_AVX2_TARGET inline void UnpackU64AVX2(u64 chunk, u8* out)
+		{
+			constexpr __m256i lowIndices = {
+			    i64(0), i64(0x0101010101010101), i64(0x0202020202020202), i64(0x0303030303030303)};
+			constexpr __m256i highIndices = {i64(0x0404040404040404), i64(0x0505050505050505),
+			    i64(0x0606060606060606), i64(0x0707070707070707)};
+			constexpr __m256i bitMasks    = {i64(0x8040201008040201), i64(0x8040201008040201),
+			    i64(0x8040201008040201), i64(0x8040201008040201)};
+			const __m256i ones            = _mm256_set1_epi8(1);
+			const __m256i bytes           = _mm256_set1_epi64x(static_cast<long long>(chunk));
+
+			const __m256i low = _mm256_cmpeq_epi8(
+			    _mm256_and_si256(_mm256_shuffle_epi8(bytes, lowIndices), bitMasks), bitMasks);
+			const __m256i high = _mm256_cmpeq_epi8(
+			    _mm256_and_si256(_mm256_shuffle_epi8(bytes, highIndices), bitMasks), bitMasks);
+
+			_mm256_storeu_si256(reinterpret_cast<__m256i*>(out), _mm256_and_si256(low, ones));
+			_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 32), _mm256_and_si256(high, ones));
+		}
+#endif
+
+#if P_SIMD_X64_AVX512_NATIVE
+		/** Mask -> 64 bytes of 0xFF/0x00 in one instruction. */
+		P_SIMD_X64_AVX512_TARGET inline void UnpackU64AVX512(u64 chunk, u8* out)
+		{
+			const __m512i expanded = _mm512_movm_epi8(__mmask64(chunk));
+			_mm512_storeu_si512(
+			    reinterpret_cast<__m512i*>(out), _mm512_and_si512(expanded, _mm512_set1_epi8(1)));
+		}
+#endif
+
+#if P_SIMD_ARM_NEON_NATIVE
+		/** Two bytes per compare, one 16-byte store, four steps. */
+		P_SIMD_ARM_NEON_TARGET inline void UnpackU64NEON(u64 chunk, u8* out)
+		{
+			const uint8x8_t masks      = vcreate_u8(0x8040201008040201ull);
+			const uint8x16_t masksPair = vcombine_u8(masks, masks);
+			const uint8x16_t one       = vdupq_n_u8(1);
+			for (i32 pairIndex = 0; pairIndex < 4; ++pairIndex)
+			{
+				const u16 pair        = u16(chunk >> (pairIndex * 16));
+				const uint8x16_t bits = vcombine_u8(vdup_n_u8(u8(pair)), vdup_n_u8(u8(pair >> 8)));
+				vst1q_u8(out + pairIndex * 16, vandq_u8(vtstq_u8(bits, masksPair), one));
+			}
+		}
+#endif
+
+		/**
+		 * Visits every index in ascending or descending order, passing its bit value.
+		 * One shared emitter; decoder selected at compile time.
+		 */
+		template<EBitArraySIMD SIMD, bool Reverse, typename Fn>
+		void ForEachBitImpl(const u64* words, i32 size, Fn fn)
+		{
+			auto emitBits = [&](u64 chunk, i32 base, i32 count)
+			{
+				switch (chunk)
+				{
+					case 0:    // None set
+						if constexpr (Reverse)
+						{
+							for (i32 i = count - 1; i >= 0; --i)
+							{
+								fn(base + i, false);
+							}
+						}
+						else
+						{
+							for (i32 i = 0; i < count; ++i)
+							{
+								fn(base + i, false);
+							}
+						}
+						return;
+					case ~0ull:    // All set
+						if constexpr (Reverse)
+						{
+							for (i32 i = count - 1; i >= 0; --i)
+							{
+								fn(base + i, true);
+							}
+						}
+						else
+						{
+							for (i32 i = 0; i < count; ++i)
+							{
+								fn(base + i, true);
+							}
+						}
+						return;
+					default: break;
+				}
+
+				// Both 32-byte unpack stores must stay inside one cache line:
+				// a straddling store cannot forward to the byte reads below.
+				alignas(64) bool bits[64];
+#if P_SIMD_X64_AVX512_NATIVE
+				if constexpr (SIMD == EBitArraySIMD::AVX512)
+					UnpackU64AVX512(chunk, reinterpret_cast<u8*>(bits));
+				else
+#endif
+#if P_SIMD_X64_AVX2_NATIVE
+				    if constexpr (SIMD == EBitArraySIMD::AVX2)
+					UnpackU64AVX2(chunk, reinterpret_cast<u8*>(bits));
+				else
+#endif
+#if P_SIMD_ARM_NEON_NATIVE
+				    if constexpr (SIMD == EBitArraySIMD::NEON)
+					UnpackU64NEON(chunk, reinterpret_cast<u8*>(bits));
+				else
+#endif
+					UnpackU64Fallback(chunk, reinterpret_cast<u8*>(bits));
+
+				if constexpr (Reverse)
+				{
+					for (i32 i = count - 1; i >= 0; --i)
+					{
+						fn(base + i, bits[i]);
+					}
+				}
+				else
+				{
+					for (i32 i = 0; i < count; ++i)
+					{
+						fn(base + i, bits[i]);
+					}
+				}
+			};
+
+			const i32 fullWords = size >> 6;
+			const i32 tailBits  = size & 63;
+			if constexpr (Reverse)
+			{
+				if (tailBits)
+				{
+					const u64 tailMask = (1ull << tailBits) - 1ull;
+					emitBits(words[fullWords] & tailMask, fullWords << 6, tailBits);
+				}
+				for (i32 word = fullWords - 1; word >= 0; --word)
+				{
+					emitBits(words[word], word << 6, 64);
+				}
+			}
+			else
+			{
+				for (i32 word = 0; word < fullWords; ++word)
+				{
+					emitBits(words[word], word << 6, 64);
+				}
+				if (tailBits)
+				{
+					const u64 tailMask = (1ull << tailBits) - 1ull;
+					emitBits(words[fullWords] & tailMask, fullWords << 6, tailBits);
+				}
+			}
+		}
+
+		/** Visits every index in ascending order, passing its bit value. */
+		template<typename Fn>
+		void ForEachBit(const u64* words, i32 size, Fn fn)
+		{
+#if P_SIMD_X64_AVX512_NATIVE
+			if (HasCPUFeature(CPUFeature::X64_AVX512))
+			{
+				ForEachBitImpl<EBitArraySIMD::AVX512, false>(words, size, fn);
+			}
+			else
+#endif
+#if P_SIMD_X64_AVX2_NATIVE
+			    if (HasCPUFeature(CPUFeature::X64_AVX2))
+			{
+				ForEachBitImpl<EBitArraySIMD::AVX2, false>(words, size, fn);
+			}
+			else
+#endif
+			{
+#if P_SIMD_ARM_NEON_NATIVE
+				ForEachBitImpl<EBitArraySIMD::NEON, false>(words, size, fn);
+#else
+				ForEachBitImpl<EBitArraySIMD::None, false>(words, size, fn);
+#endif
+			}
+		}
+
+		/** Visits every index in descending order, passing its bit value. */
+		template<typename Fn>
+		void ForEachBitReverse(const u64* words, i32 size, Fn fn)
+		{
+#if P_SIMD_X64_AVX512_NATIVE
+			if (HasCPUFeature(CPUFeature::X64_AVX512))
+			{
+				ForEachBitImpl<EBitArraySIMD::AVX512, true>(words, size, fn);
+			}
+			else
+#endif
+#if P_SIMD_X64_AVX2_NATIVE
+			    if (HasCPUFeature(CPUFeature::X64_AVX2))
+			{
+				ForEachBitImpl<EBitArraySIMD::AVX2, true>(words, size, fn);
+			}
+			else
+#endif
+			{
+#if P_SIMD_ARM_NEON_NATIVE
+				ForEachBitImpl<EBitArraySIMD::NEON, true>(words, size, fn);
+#else
+				ForEachBitImpl<EBitArraySIMD::None, true>(words, size, fn);
+#endif
+			}
+		}
+	}    // namespace details
+
 	struct P_API BitArray
 	{
 	private:
 		/** The number of bits in this bit array */
 		i32 size = 0;
-		TArray<u32> bits;
-
+		TArray<u64> bits;
 
 	public:
 		BitArray() = default;
 		BitArray(i32 newSize);
 		BitArray(i32 newSize, bool value);
-		BitArray(const u32* data, i32 newSize);
+		BitArray(const u64* data, i32 newSize);
 		BitArray(const bool* data, i32 newSize);
 		BitArray(std::initializer_list<bool> initList)
 		    : BitArray(initList.begin(), i32(initList.size()))
@@ -1847,7 +2395,7 @@ namespace p
 		BitArray(Arena& arena) : bits(arena) {}
 		BitArray(Arena& arena, i32 newSize);
 		BitArray(Arena& arena, i32 newSize, bool value);
-		BitArray(Arena& arena, const u32* data, i32 newSize);
+		BitArray(Arena& arena, const u64* data, i32 newSize);
 		BitArray(Arena& arena, const bool* data, i32 newSize);
 		BitArray(Arena& arena, std::initializer_list<bool> initList)
 		    : BitArray(arena, initList.begin(), i32(initList.size()))
@@ -1859,7 +2407,7 @@ namespace p
 		BitArray& operator=(const BitArray& other);
 
 		/** @return true if a bit is set */
-		bool IsSet(i32 index) const;
+		bool IsTrue(i32 index) const;
 
 		// Set all bits in this array
 		void SetAllTrue();
@@ -1881,11 +2429,11 @@ namespace p
 		// Flip a single bit
 		void Flip(i32 index)
 		{
-			Set(index, !IsSet(index));
+			Set(index, !IsTrue(index));
 		};
 
-		// Fill with a 32-bit pattern
-		void FillBitArray(u32 pattern);
+		// Fill with a 64-bit pattern
+		void FillBitArray(u64 pattern);
 
 		void Resize(i32 newSize, const Shrink shouldShrink = Shrink::Yes);
 
@@ -1893,16 +2441,10 @@ namespace p
 
 		void Clear();
 
-		// Returns index of next set bit in array (wraps around only if loops)
-		i32 GetNextSet(i32 index, bool loops = false) const;
-
-		// @return index of previous set bit in array (wraps around only if loops)
-		i32 GetPreviousSet(i32 index, bool loops = false) const;
-
 		/** @return number of set bits in the whole array. */
 		i32 CountSetBits() const;
 
-		constexpr u32* Data() const
+		constexpr u64* Data() const
 		{
 			return bits.Data();
 		}
@@ -1912,10 +2454,32 @@ namespace p
 		{
 			return size;
 		}
+
+		/** Visits every index and its bit value. */
+		template<typename Fn>
+		void ForEach(Fn fn) const
+		{
+			details::ForEachBit(Data(), Size(), fn);
+		}
+
+		/** Visits every index whose bit is set. */
+		template<typename Fn>
+		void ForEachTrue(Fn fn) const
+		{
+			details::ForEach<true>(Data(), Size(), fn);
+		}
+
+		/** Visits every index whose bit is clear. */
+		template<typename Fn>
+		void ForEachFalse(Fn fn) const
+		{
+			details::ForEach<false>(Data(), Size(), fn);
+		}
+
 		// @return the number of bits reserved on the buffer
 		i32 Capacity() const
 		{
-			return bits.Capacity() * sizeof(u32) * 8;
+			return bits.Capacity() * sizeof(u64) * 8;
 		}
 
 		/** @return true if index is contained on the bit array */
@@ -1932,7 +2496,7 @@ namespace p
 
 		bool operator[](i32 index) const
 		{
-			return IsSet(index);
+			return IsTrue(index);
 		}
 
 		BitArray operator~()
@@ -2002,13 +2566,14 @@ namespace p
 
 		static constexpr i32 CalculateDataSize(i32 bitSize)
 		{
-			return ((bitSize - 1) >> 5) + 1;
+			return ((bitSize - 1) >> 6) + 1;
 		}
 
 	private:
 
 		void SetFromBools(const bool* data, i32 count);
 	};
+#pragma endregion BitArray
 
 
 	////////////////////////////////

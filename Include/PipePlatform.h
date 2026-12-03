@@ -74,6 +74,66 @@
 #endif
 
 
+#pragma region Compilers
+#ifndef P_COMPILER_MSVC
+	#if defined(_MSC_VER)
+		#define P_COMPILER_MSVC 1
+	#else
+		#define P_COMPILER_MSVC 0
+	#endif
+#endif
+#ifndef P_COMPILER_CLANG
+	#if defined(__clang__)
+		#define P_COMPILER_CLANG 1
+	#else
+		#define P_COMPILER_CLANG 0
+	#endif
+#endif
+#ifndef P_COMPILER_GCC
+	#if defined(__GNUC__) && !defined(__clang__)
+		#define P_COMPILER_GCC 1
+	#else
+		#define P_COMPILER_GCC 0
+	#endif
+#endif
+#pragma endregion Compilers
+
+
+#pragma region Architectures
+/** This was originally created for SIMDe: simde/simde-arch.h
+ *
+ * Different compilers define different preprocessor macros for the
+ * same architecture.  This is an attempt to provide a single
+ * interface which is usable on any compiler.
+ */
+
+/* AMD64 / x86_64 <https://en.wikipedia.org/wiki/X86-64> */
+#if defined(__amd64__) || defined(__amd64) || defined(__x86_64__) || defined(__x86_64) \
+    || defined(_M_X64) || defined(_M_AMD64)
+	#if !defined(_M_ARM64EC)
+		#define P_ARCH_X64 1000
+	#endif
+#endif
+
+/* AArch64 <https://en.wikipedia.org/wiki/ARM_architecture> */
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+	#define P_ARCH_AARCH64 1000
+#endif
+
+/* RISC-V <https://en.wikipedia.org/wiki/RISC-V> */
+#if (defined(__riscv) || defined(__riscv__))
+	#define P_ARCH_RISCV 1
+#endif
+
+// WebAssembly
+#ifndef P_ARCH_WASM
+	#if defined(__wasm__)
+		#define P_ARCH_WASM 1
+	#endif
+#endif
+#pragma endregion Architectures
+
+
 #if P_PLATFORM_WINDOWS
 	#define P_FORCEINLINE __forceinline     /* Force code to be inline */
 	#define P_NOINLINE __declspec(noinline) /* Force code to not be inlined */
@@ -372,3 +432,220 @@ namespace p
 	};
 }    // namespace p
 #pragma endregion Platform Misc
+
+
+#pragma region Platform SIMD
+
+#pragma region SIMD Extensions
+// x86 SIMD extensions
+#if defined(P_ARCH_X64)
+     // MMX, SSE and SSE2 are guaranteed by the x86-64 baseline.
+
+	#define P_SIMD_X86_MMX 1
+	#define P_SIMD_X86_SSE 1
+	#define P_SIMD_X86_SSE2 1
+	#if defined(__SSE3__)
+		#define P_SIMD_X64_SSE3 1
+	#endif
+	#if defined(__SSSE3__)
+		#define P_SIMD_X64_SSSE3 1
+	#endif
+	#if defined(__SSE4_1__)
+		#define P_SIMD_X64_SSE4_1 1
+	#endif
+	#if defined(__SSE4_2__)
+		#define P_SIMD_X64_SSE4_2 1
+	#endif
+	#if defined(__AVX__)
+		#define P_SIMD_X64_AVX 1
+		#if !defined(P_SIMD_X64_SSE3)
+			#define P_SIMD_X64_SSE3 1
+		#endif
+		#ifndef P_SIMD_X64_SSE4_1
+			#define P_SIMD_X64_SSE4_1 1
+		#endif
+		#ifndef P_SIMD_X64_SSE4_2
+			#define P_SIMD_X64_SSE4_2 1
+		#endif
+	#endif
+	#if defined(__AVX2__)
+		#define P_SIMD_X64_AVX2 1
+		#if defined(_MSC_VER)
+			#define P_SIMD_X64_FMA 1
+		#endif
+	#endif
+	#if defined(__FMA__)
+		#define P_SIMD_X64_FMA 1
+		#if !defined(P_SIMD_X64_AVX)
+			#define P_SIMD_X64_AVX 1
+		#endif
+	#endif
+    // AVX-512 baseline: F + CD + BW + DQ + VL.
+	#if defined(__AVX512F__) && defined(__AVX512CD__) && defined(__AVX512BW__) \
+	    && defined(__AVX512DQ__) && defined(__AVX512VL__)
+		#define P_SIMD_X64_AVX512 1
+	#endif
+
+    // Ice Lake set: baseline + VNNI, IFMA, VBMI, VBMI2, VPOPCNTDQ,
+    // BITALG, GFNI, VAES, VPCLMULQDQ.
+	#if defined(P_SIMD_X64_AVX512)                                                          \
+	    && (defined(__AVX512VNNI__) || (defined(__AVX10_VER__) && __AVX10_VER__ >= 1))      \
+	    && (defined(__AVX512IFMA__) || (defined(__AVX10_VER__) && __AVX10_VER__ >= 1))      \
+	    && (defined(__AVX512VBMI__) || (defined(__AVX10_VER__) && __AVX10_VER__ >= 1))      \
+	    && (defined(__AVX512VBMI2__) || (defined(__AVX10_VER__) && __AVX10_VER__ >= 1))     \
+	    && (defined(__AVX512VPOPCNTDQ__) || (defined(__AVX10_VER__) && __AVX10_VER__ >= 1)) \
+	    && (defined(__AVX512BITALG__) || (defined(__AVX10_VER__) && __AVX10_VER__ >= 1))    \
+	    && defined(__GFNI__) && defined(__VAES__) && defined(__VPCLMULQDQ__)
+		#define P_SIMD_X64_AVX512ICL 1
+	#endif
+#endif
+#if P_ARCH_X64 && (P_COMPILER_CLANG || P_COMPILER_GCC)
+	#define P_SIMD_X64_TARGET(name) __attribute__((target(name)))
+	#define P_SIMD_X64_NATIVE(compiled) 1
+#else
+	#define P_SIMD_X64_TARGET(name)
+	#define P_SIMD_X64_NATIVE(compiled) (compiled)
+#endif
+#define P_SIMD_X64_SSE3_TARGET P_SIMD_X64_TARGET("sse3")
+#define P_SIMD_X64_SSE3_NATIVE P_SIMD_X64_NATIVE(P_SIMD_X64_SSE3)
+#define P_SIMD_X64_SSSE3_TARGET P_SIMD_X64_TARGET("ssse3")
+#define P_SIMD_X64_SSSE3_NATIVE P_SIMD_X64_NATIVE(P_SIMD_X64_SSSE3)
+#define P_SIMD_X64_SSE4_1_TARGET P_SIMD_X64_TARGET("sse4.1")
+#define P_SIMD_X64_SSE4_1_NATIVE P_SIMD_X64_NATIVE(P_SIMD_X64_SSE4_1)
+#define P_SIMD_X64_SSE4_2_TARGET P_SIMD_X64_TARGET("sse4.2")
+#define P_SIMD_X64_SSE4_2_NATIVE P_SIMD_X64_NATIVE(P_SIMD_X64_SSE4_2)
+#define P_SIMD_X64_AVX_TARGET P_SIMD_X64_TARGET("avx")
+#define P_SIMD_X64_AVX_NATIVE P_SIMD_X64_NATIVE(P_SIMD_X64_AVX)
+#define P_SIMD_X64_AVX2_TARGET P_SIMD_X64_TARGET("avx2")
+#define P_SIMD_X64_AVX2_NATIVE P_SIMD_X64_NATIVE(P_SIMD_X64_AVX2)
+#define P_SIMD_X64_FMA_TARGET P_SIMD_X64_TARGET("fma")
+#define P_SIMD_X64_FMA_NATIVE P_SIMD_X64_NATIVE(P_SIMD_X64_FMA)
+#define P_SIMD_X64_AVX512_TARGET P_SIMD_X64_TARGET("avx512f,avx512cd,avx512bw,avx512dq,avx512vl")
+#define P_SIMD_X64_AVX512_NATIVE P_SIMD_X64_NATIVE(P_SIMD_X64_AVX512)
+#define P_SIMD_X64_AVX512ICL_TARGET                     \
+	P_SIMD_X64_TARGET(                                  \
+	    "avx512f,avx512cd,avx512bw,avx512dq,avx512vl,"  \
+	    "avx512vnni,avx512ifma,avx512vbmi,avx512vbmi2," \
+	    "avx512vpopcntdq,avx512bitalg,gfni,vaes,vpclmulqdq")
+#define P_SIMD_X64_AVX512ICL_NATIVE P_SIMD_X64_NATIVE(P_SIMD_X64_AVX512ICL)
+
+// ARM SIMD extensions
+#if defined(__ARM_NEON)
+	#define P_SIMD_ARM_NEON 1
+#endif
+#if defined(__ARM_FEATURE_SVE) && __ARM_FEATURE_SVE
+	#define P_SIMD_ARM_SVE 1
+#endif
+#if defined(__ARM_FEATURE_SVE2) && __ARM_FEATURE_SVE2
+	#define P_SIMD_ARM_SVE2 1
+#endif
+#if P_ARCH_AARCH64
+	#define P_SIMD_ARM_NEON_NATIVE 1
+	#define P_SIMD_ARM_NEON_TARGET
+#else
+	#define P_SIMD_ARM_NEON_NATIVE (P_SIMD_ARM_NEON)
+	#define P_SIMD_ARM_NEON_TARGET
+#endif
+
+// RISC-V SIMD extensions
+#if defined(__riscv_v) || (defined(__riscv_zve64d) && defined(__riscv_zvl128b))
+	#define P_SIMD_RISCV_V 1
+#endif
+#if P_ARCH_RISCV && (P_COMPILER_CLANG || P_COMPILER_GCC)
+	#define P_SIMD_RISCV_V_TARGET __attribute__((target("arch=+v")))
+	#define P_SIMD_RISCV_V_NATIVE 1
+#else
+	#define P_SIMD_RISCV_V_TARGET
+	#define P_SIMD_RISCV_V_NATIVE (P_SIMD_RISCV_V)
+#endif
+
+// WebAssembly SIMD extensions
+#if defined(P_ARCH_WASM)
+	#if defined(__wasm_simd128__)
+		#define P_SIMD_WASM_SIMD128 1
+	#endif
+	#if defined(__wasm_relaxed_simd__)
+		#define P_SIMD_WASM_RELAXED_SIMD 1
+	#endif
+#endif
+#pragma endregion SIMD Extensions
+
+
+namespace p
+{
+	/**
+	 * CPU/SIMD feature flags, modelled after FFmpeg's AV_CPU_FLAG_*.
+	 * Values overlap between architectures: only query features belonging to the
+	 * active target platform.
+	 */
+	enum class CPUFeature : u32
+	{
+		None = 0,
+
+		// x86-64
+		// MMX, SSE and SSE2 are guaranteed by the x86-64 baseline.
+		X64_SSE3       = 1u << 0,
+		X64_SSSE3      = 1u << 1,
+		X64_SSE4_1     = 1u << 2,
+		X64_SSE4_2     = 1u << 3,
+		X64_AVX        = 1u << 4,
+		X64_AVX2       = 1u << 5,
+		X64_FMA        = 1u << 6,
+		X64_BMI1       = 1u << 7,
+		X64_BMI2       = 1u << 8,
+		X64_POPCNT     = 1u << 9,
+		X64_LZCNT      = 1u << 10,
+		X64_AES        = 1u << 11,
+		X64_PCLMUL     = 1u << 12,
+		X64_SHA        = 1u << 13,
+		X64_GFNI       = 1u << 14,
+		X64_VAES       = 1u << 15,
+		X64_VPCLMULQDQ = 1u << 16,
+		X64_AVX512     = 1u << 17,
+		X64_AVX512ICL  = 1u << 18,
+
+		// ARM
+		ARM_NEON = 1u << 0,
+
+		// RISC-V
+		RISCV_V = 1u << 0,
+	};
+
+	constexpr CPUFeature operator|(CPUFeature lhs, CPUFeature rhs)
+	{
+		return CPUFeature(u32(lhs) | u32(rhs));
+	}
+	constexpr CPUFeature operator&(CPUFeature lhs, CPUFeature rhs)
+	{
+		return CPUFeature(u32(lhs) & u32(rhs));
+	}
+	constexpr CPUFeature operator~(CPUFeature value)
+	{
+		return CPUFeature(~u32(value));
+	}
+	constexpr CPUFeature& operator|=(CPUFeature& lhs, CPUFeature rhs)
+	{
+		return lhs = lhs | rhs;
+	}
+	constexpr CPUFeature& operator&=(CPUFeature& lhs, CPUFeature rhs)
+	{
+		return lhs = lhs & rhs;
+	}
+
+	/** Detects every CPU/SIMD feature supported by the CPU and the OS. */
+	P_API CPUFeature DetectCPUFeatures();
+
+	/** @return all supported CPU/SIMD features, detected once per process. */
+	inline CPUFeature GetCPUFeatures()
+	{
+		static const CPUFeature features = DetectCPUFeatures();
+		return features;
+	}
+
+	/** @return true if every bit in feature is present in the cached mask. */
+	inline bool HasCPUFeature(CPUFeature feature)
+	{
+		return (GetCPUFeatures() & feature) == feature;
+	}
+}    // namespace p
+#pragma endregion Platform SIMD
