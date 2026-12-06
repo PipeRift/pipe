@@ -7,227 +7,356 @@
 using namespace p;
 
 
-struct TypeA
-{};
-struct TypeB
-{};
-struct TypeC
-{};
-
-
 namespace
 {
-	IdContext ctx;
-	Id id1;
-	Id id2;
-	Id id3;
-	Id id4;
-	Id id5;
+	struct FTagA
+	{};
+	struct FTagB
+	{};
+	struct FTagC
+	{};
+	struct FUnused
+	{};
+
+	void AddTags(IdContext& ctx, Id id, bool a, bool b, bool c)
+	{
+		if (a)
+		{
+			ctx.Add<FTagA>(id);
+		}
+		if (b)
+		{
+			ctx.Add<FTagB>(id);
+		}
+		if (c)
+		{
+			ctx.Add<FTagC>(id);
+		}
+	}
+
+	TArray<Id> Sorted(TArray<Id> ids)
+	{
+		ids.Sort();
+		return ids;
+	}
 }    // namespace
 
 
-P_SPEC("ECS", []()
+P_SPEC("ECS.Filtering", []()
 {
-	Describe("Filtering", []()
+	It("FindAllIdsWithMatchesAllComponents", []()
 	{
-		BeforeEach([]()
-		{
-			ctx = {};
-			id1 = AddId(ctx);
-			id2 = AddId(ctx);
-			id3 = AddId(ctx);
-			id4 = AddId(ctx);
-			id5 = AddId(ctx);
-			ctx.Add<TypeA>(id1);
-			ctx.Add<TypeA, TypeB, TypeC>(id2);
-			ctx.Add<TypeB, TypeC>(id3);
-			ctx.Add<TypeB, TypeC>(id4);
-			ctx.Add<TypeB>(id5);
-		});
+		IdContext ctx;
+		TArray<Id> ids{4};
+		AddId(ctx, ids);
+		AddTags(ctx, ids[0], true, false, false);
+		AddTags(ctx, ids[1], true, true, false);
+		AddTags(ctx, ids[2], false, true, true);
+		AddTags(ctx, ids[3], true, true, true);
 
-		Describe("FindAllIdsWith/FindAllIdsWithAny", []()
-		{
-			It("Can get list matching all", []()
-			{
-				TIdScope<TypeA, TypeB, TypeC> access{ctx};
-				TArray<Id> typeIds = FindAllIdsWith<TypeA>(access);
-				Expect(typeIds.Contains(id1)).ToBeTrue();
-				Expect(typeIds.Contains(id2)).ToBeTrue();
-				Expect(typeIds.Contains(id3)).ToBeFalse();
+		const TArray<Id> ab = FindAllIdsWith<FTagA, FTagB>(ctx);
+		Expect(Sorted(ab)).ToEqual(TArray<Id>{ids[1], ids[3]});
 
-				TArray<Id> type2Ids = FindAllIdsWith<TypeB, TypeC>(access);
-				Expect(type2Ids.Contains(id1)).ToBeFalse();
-				Expect(type2Ids.Contains(id2)).ToBeTrue();
-				Expect(type2Ids.Contains(id3)).ToBeTrue();
-			});
+		const TArray<Id> none = FindAllIdsWith<FTagA, FTagC>(ctx);
+		Expect(none).ToEqual(TArray<Id>{ids[3]});
+	});
 
-			It("Can get list matching any", []()
-			{
-				TIdScope<TypeA, TypeB, TypeC> access{ctx};
-				TArray<Id> typeIds = FindAllIdsWithAny<TypeA>(access);
-				Expect(typeIds.Contains(id1)).ToBeTrue();
-				Expect(typeIds.Contains(id2)).ToBeTrue();
-				Expect(typeIds.Contains(id3)).ToBeFalse();
+	It("FindAllIdsWithMatchesAnyComponent", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{4};
+		AddId(ctx, ids);
+		AddTags(ctx, ids[0], true, false, false);
+		AddTags(ctx, ids[1], false, true, false);
+		AddTags(ctx, ids[2], false, false, true);
+		AddTags(ctx, ids[3], false, false, false);
 
-				TArray<Id> type2Ids = FindAllIdsWithAny<TypeA, TypeC>(access);
-				Expect(type2Ids.Contains(id1)).ToBeTrue();
-				Expect(type2Ids.Contains(id2)).ToBeTrue();
-				Expect(type2Ids.Contains(id3)).ToBeTrue();
-			});
+		const TArray<Id> any = FindAllIdsWithAny<FTagA, FTagC>(ctx);
+		Expect(Sorted(any)).ToEqual(TArray<Id>{ids[0], ids[2]});
 
-			It("Doesn't list removed ids", []()
-			{
-				TIdScope<TypeB> access{ctx};
-				RmId(ctx, id2, RmIdFlags::Instant);
-				RmId(ctx, id3, RmIdFlags::Instant);
-				RmId(ctx, id4, RmIdFlags::Instant);
+		const TArray<Id> unique = FindAllIdsWithAnyUnique<FTagA, FTagB>(ctx);
+		Expect(Sorted(unique)).ToEqual(TArray<Id>{ids[0], ids[1]});
+	});
 
-				TArray<Id> ids = FindAllIdsWith<TypeB>(access);
-				Expect(ids.Contains(NoId)).ToBeFalse();
-				Expect(ids.Size()).ToEqual(1);
-			});
+	It("FindAllIgnoresRemovedSlots", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{3};
+		AddId(ctx, ids);
+		AddTags(ctx, ids[0], true, false, false);
+		AddTags(ctx, ids[1], true, false, false);
+		AddTags(ctx, ids[2], true, false, false);
 
-			It("Doesn't list (deferred) removed ids", []()
-			{
-				TIdScope<TypeB> access{ctx};
-				RmId(ctx, id2);
-				RmId(ctx, id3);
-				RmId(ctx, id4);
+		ctx.Remove<FTagA>(ids[0]);
+		Expect(FindAllIdsWith<FTagA>(ctx)).ToEqual(TArray<Id>{ids[1], ids[2]});
+		const TArray<Id> any = FindAllIdsWithAny<FTagA>(ctx);
+		Expect(Sorted(any)).ToEqual(TArray<Id>{ids[1], ids[2]});
+	});
 
-				FlushDeferredRemovals(ctx);
+	It("FindAllWithEmptyOrMissingPoolsIsEmpty", []()
+	{
+		IdContext ctx;
+		const Id id = AddId(ctx);
+		ctx.Add<FTagA>(id);
 
-				TArray<Id> ids = FindAllIdsWith<TypeB>(access);
-				Expect(ids.Contains(NoId)).ToBeFalse();
-				Expect(ids.Size()).ToEqual(1);
-			});
-		});
+		Expect(FindAllIdsWith<FUnused>(ctx).IsEmpty()).ToBeTrue();
+		Expect(FindAllIdsWith<FTagA, FUnused>(ctx).IsEmpty()).ToBeTrue();
 
-		Describe("ExcludeIdsWith", []()
-		{
-			It("Removes ids containing component", []()
-			{
-				TIdScope<TypeA, TypeB, TypeC> access{ctx};
-				TArray<Id> typeIds = FindAllIdsWithAny<TypeA>(access);
+		// Direct API with no pools at all.
+		TArray<Id> ids;
+		FindAllIdsWith(TView<const IPool* const>{}, ids);
+		Expect(ids.IsEmpty()).ToBeTrue();
+	});
 
-				ExcludeIdsWith<TypeC>(access, typeIds);
-				Expect(typeIds.Contains(id1)).ToBeTrue();
-				Expect(typeIds.Contains(id2)).ToBeFalse();
-				Expect(typeIds.Contains(id3)).ToBeFalse();
-			});
+	It("GetFirstIdWithSkipsRemovedSlots", []()
+	{
+		IdContext ctx;
+		const Id first = AddId(ctx);
+		const Id second = AddId(ctx);
+		ctx.Add<FTagA>(first);
+		ctx.Add<FTagA>(second);
+		ctx.Remove<FTagA>(first);
 
-			It("Removes ids not containing component", []()
-			{
-				TIdScope<TypeA, TypeB, TypeC> access{ctx};
-				TArray<Id> typeIds = FindAllIdsWithAny<TypeA>(access);
+		Expect(GetFirstIdWith<FTagA>(ctx)).ToEqual(second);
+		Expect(GetFirstIdWith<FTagA, FTagB>(ctx)).ToEqual(NoId);
 
-				ExcludeIdsWithout<TypeC>(access, typeIds);
-				Expect(typeIds.Contains(id1)).ToBeFalse();
-				Expect(typeIds.Contains(id2)).ToBeTrue();
-				Expect(typeIds.Contains(id3)).ToBeFalse();
-			});
+		ctx.Remove<FTagA>(second);
+		Expect(GetFirstIdWith<FTagA>(ctx)).ToEqual(NoId);
+	});
 
-			It("Removes ids containing multiple component", []()
-			{
-				TIdScope<TypeA, TypeB, TypeC> access{ctx};
-				TArray<Id> typeIds = FindAllIdsWithAny<TypeA, TypeB, TypeC>(access);
+	It("GetFirstIdWithEmptyInputIsNoId", []()
+	{
+		Expect(GetFirstIdWith(TView<const IPool* const>{})).ToEqual(NoId);
+	});
 
-				ExcludeIdsWith<TypeB, TypeC>(access, typeIds);
-				Expect(typeIds.Contains(id1)).ToBeTrue();
-				Expect(typeIds.Contains(id2)).ToBeFalse();
-				Expect(typeIds.Contains(id3)).ToBeFalse();
-			});
-		});
+	It("ExcludeIdsWithRemovesMatchingIds", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{4};
+		AddId(ctx, ids);
+		AddTags(ctx, ids[0], true, false, false);
+		AddTags(ctx, ids[1], false, true, false);
+		AddTags(ctx, ids[2], false, false, true);
 
-		Describe("FindIdsWith", []()
-		{
-			It("Finds ids containing a component from a list", []()
-			{
-				TArray<Id> source{id1, id2, id3};
+		TArray<Id> kept = ids;
+		ExcludeIdsWith<FTagA, FTagB>(ctx, kept);
+		Expect(Sorted(kept)).ToEqual(TArray<Id>{ids[2], ids[3]});
+	});
 
-				TIdScope<TypeA> access{ctx};
-				TArray<Id> typeIds = FindIdsWith<TypeA>(access, source);
-				Expect(typeIds.Contains(id1)).ToBeTrue();
-				Expect(typeIds.Contains(id2)).ToBeTrue();
-				Expect(typeIds.Contains(id3)).ToBeFalse();
-			});
+	It("ExcludeIdsWithoutRemovesUnmatchedIds", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{4};
+		AddId(ctx, ids);
+		AddTags(ctx, ids[0], true, false, false);
+		AddTags(ctx, ids[1], false, true, false);
 
-			It("Finds ids not containing a component from a list", []()
-			{
-				TArray<Id> source{id1, id2, id3};
+		TArray<Id> kept = ids;
+		ExcludeIdsWithout<FTagA>(ctx, kept);
+		Expect(kept).ToEqual(TArray<Id>{ids[0]});
+	});
 
-				TIdScope<TypeA> access{ctx};
-				TArray<Id> ids = FindIdsWithout<TypeA>(access, source);
-				Expect(ids.Contains(id1)).ToBeFalse();
-				Expect(ids.Contains(id2)).ToBeFalse();
-				Expect(ids.Contains(id3)).ToBeTrue();
-			});
-		});
+	It("ExcludeWithMissingPoolIsNoOp", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{2};
+		AddId(ctx, ids);
 
-		Describe("ExtractIdsWith", []()
-		{
-			It("Finds and removes ids containing a component from a list", []()
-			{
-				TArray<Id> source{id1, id2, id3};
+		TArray<Id> kept = ids;
+		ExcludeIdsWith<FUnused>(ctx, kept);
+		ExcludeIdsWithStable<FUnused>(ctx, kept);
+		Expect(kept).ToEqual(ids);
+	});
 
-				TIdScope<TypeA> access{ctx};
-				TArray<Id> ids = ExtractIdsWith<TypeA>(access, source);
-				Expect(ids.Contains(id1)).ToBeTrue();
-				Expect(ids.Contains(id2)).ToBeTrue();
-				Expect(ids.Contains(id3)).ToBeFalse();
-				Expect(source.Contains(id1)).ToBeFalse();
-				Expect(source.Contains(id2)).ToBeFalse();
-				Expect(source.Contains(id3)).ToBeTrue();
-			});
+	It("ExcludeWithoutMissingPoolRemovesAll", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{2};
+		AddId(ctx, ids);
 
-			It("Finds and removes ids not containing a component from a list", []()
-			{
-				TArray<Id> source{id1, id2, id3};
+		TArray<Id> unstable = ids;
+		ExcludeIdsWithout<FUnused>(ctx, unstable);
+		Expect(unstable.IsEmpty()).ToBeTrue();
 
-				TIdScope<TypeA> access{ctx};
-				TArray<Id> ids = ExtractIdsWithout<TypeA>(access, source);
-				Expect(ids.Contains(id1)).ToBeFalse();
-				Expect(ids.Contains(id2)).ToBeFalse();
-				Expect(ids.Contains(id3)).ToBeTrue();
-				Expect(source.Contains(id1)).ToBeTrue();
-				Expect(source.Contains(id2)).ToBeTrue();
-				Expect(source.Contains(id3)).ToBeFalse();
-			});
-		});
+		TArray<Id> stable = ids;
+		ExcludeIdsWithoutStable<FUnused>(ctx, stable);
+		Expect(stable.IsEmpty()).ToBeTrue();
+	});
 
-		It("Can filter directly from ECS", []()
-		{
-			TArray<Id> ids1 = FindAllIdsWith<TypeA>(ctx);
-			Expect(ids1.Contains(id1)).ToBeTrue();
+	It("ExcludeIdsWithoutAnyKeepsIdsWithAnyComponent", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{4};
+		AddId(ctx, ids);
+		AddTags(ctx, ids[0], true, false, false);
+		AddTags(ctx, ids[1], false, true, false);
+		AddTags(ctx, ids[2], false, false, false);
 
-			TArray<Id> ids2 = FindAllIdsWithAny<TypeA>(ctx);
-			Expect(ids2.Contains(id1)).ToBeTrue();
+		TArray<Id> unstable = ids;
+		ExcludeIdsWithoutAny<FTagA, FTagB>(ctx, unstable);
+		Expect(Sorted(unstable)).ToEqual(TArray<Id>{ids[0], ids[1]});
 
-			TArray<Id> ids3 = FindAllIdsWithAny<TypeA>(ctx);
-			ExcludeIdsWith<TypeC>(ctx, ids3);
-			Expect(ids3.Contains(id1)).ToBeTrue();
+		TArray<Id> stable = ids;
+		ExcludeIdsWithoutAnyStable<FTagA, FTagB>(ctx, stable);
+		Expect(stable).ToEqual(TArray<Id>{ids[0], ids[1]});
+	});
 
-			TArray<Id> ids4 = FindAllIdsWithAny<TypeA>(ctx);
-			ExcludeIdsWithout<TypeC>(ctx, ids4);
-			Expect(ids4.Contains(id1)).ToBeFalse();
-		});
+	It("ExcludeIdsWithoutAnyHandlesMultipleWords", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{100};
+		AddId(ctx, ids);
+		ctx.Add<FTagA>(ids[0]);
+		ctx.Add<FTagA>(ids[63]);
+		ctx.Add<FTagA>(ids[64]);
+		ctx.Add<FTagA>(ids[99]);
 
-		It("Can filter CRemoved", []()
-		{
-			RmId(ctx, id1);
-			RmId(ctx, id2);
-			RmId(ctx, id3);
+		TArray<Id> unstable = ids;
+		ExcludeIdsWithoutAny<FTagA>(ctx, unstable);
+		Expect(Sorted(unstable)).ToEqual(TArray<Id>{ids[0], ids[63], ids[64], ids[99]});
 
-			TArray<Id> ids1 = FindAllIdsWith<TypeA>(ctx);
-			Expect(ids1.Contains(id1)).ToBeTrue();
-			TArray<Id> ids2 = FindAllIdsWith<CRemoved>(ctx);
-			Expect(ids2.Contains(id1)).ToBeTrue();
-			Expect(ids2.Contains(id2)).ToBeTrue();
-			Expect(ids2.Contains(id3)).ToBeTrue();
-			Expect(ids2.Size()).ToEqual(3);
+		TArray<Id> stable = ids;
+		ExcludeIdsWithoutAnyStable<FTagA>(ctx, stable);
+		Expect(stable).ToEqual(TArray<Id>{ids[0], ids[63], ids[64], ids[99]});
+	});
 
-			TArray<Id> ids3 = FindAllIdsWith<CRemoved, TypeA>(ctx);
-			Expect(ids3.Contains(id1)).ToBeTrue();
-			Expect(ids3.Contains(id2)).ToBeTrue();
-		});
+	It("ExcludeIdsWithoutAnyKeepsDuplicateMatches", []()
+	{
+		IdContext ctx;
+		const Id a = AddId(ctx);
+		const Id b = AddId(ctx);
+		ctx.Add<FTagA>(a);
+
+		TArray<Id> unstable{a, b, a, b};
+		ExcludeIdsWithoutAny<FTagA>(ctx, unstable);
+		Expect(Sorted(unstable)).ToEqual(TArray<Id>{a, a});
+
+		TArray<Id> stable{a, b, a, b};
+		ExcludeIdsWithoutAnyStable<FTagA>(ctx, stable);
+		Expect(stable).ToEqual(TArray<Id>{a, a});
+	});
+
+	It("ExcludeIdsWithoutAnyWithNoPoolsRemovesAll", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{2};
+		AddId(ctx, ids);
+
+		ExcludeIdsWithoutAny(TView<const IPool* const>{}, ids);
+		Expect(ids.IsEmpty()).ToBeTrue();
+	});
+
+	It("FindIdsWithSelectsFromSource", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{4};
+		AddId(ctx, ids);
+		AddTags(ctx, ids[0], true, false, false);
+		AddTags(ctx, ids[1], true, false, false);
+		AddTags(ctx, ids[2], false, true, false);
+
+		const TArray<Id> source{ids[0], ids[2], ids[3]};
+		Expect(Sorted(FindIdsWith<FTagA>(ctx, source))).ToEqual(TArray<Id>{ids[0]});
+		Expect(Sorted(FindIdsWithout<FTagA>(ctx, source))).ToEqual(TArray<Id>{ids[2], ids[3]});
+	});
+
+	It("FindIdsWithMissingPoolIsEmpty", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{2};
+		AddId(ctx, ids);
+
+		Expect(FindIdsWith<FUnused>(ctx, ids).IsEmpty()).ToBeTrue();
+		Expect(Sorted(FindIdsWithout<FUnused>(ctx, ids))).ToEqual(Sorted(ids));
+	});
+
+	It("ExtractIdsWithMovesMatchingIds", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{4};
+		AddId(ctx, ids);
+		AddTags(ctx, ids[0], true, false, false);
+		AddTags(ctx, ids[1], false, true, false);
+		AddTags(ctx, ids[2], true, false, false);
+
+		TArray<Id> source{ids[0], ids[1], ids[2]};
+		TArray<Id> extracted;
+		ExtractIdsWith<FTagA>(ctx, source, extracted);
+		Expect(Sorted(extracted)).ToEqual(TArray<Id>{ids[0], ids[2]});
+		Expect(source).ToEqual(TArray<Id>{ids[1]});
+
+		TArray<Id> orderedSource{ids[0], ids[1], ids[2]};
+		const TArray<Id> ordered = ExtractIdsWithStable<FTagA>(ctx, orderedSource);
+		Expect(Sorted(ordered)).ToEqual(TArray<Id>{ids[0], ids[2]});
+		Expect(orderedSource).ToEqual(TArray<Id>{ids[1]});
+	});
+
+	It("ExtractIdsWithoutMovesUnmatchedIds", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{3};
+		AddId(ctx, ids);
+		AddTags(ctx, ids[0], true, false, false);
+
+		TArray<Id> source{ids[0], ids[1], ids[2]};
+		TArray<Id> extracted;
+		ExtractIdsWithout<FTagA>(ctx, source, extracted);
+		Expect(Sorted(extracted)).ToEqual(TArray<Id>{ids[1], ids[2]});
+		Expect(source).ToEqual(TArray<Id>{ids[0]});
+
+		TArray<Id> orderedSource{ids[0], ids[1], ids[2]};
+		const TArray<Id> ordered = ExtractIdsWithoutStable<FTagA>(ctx, orderedSource);
+		Expect(Sorted(ordered)).ToEqual(TArray<Id>{ids[1], ids[2]});
+	});
+
+	It("ExtractWithMissingPoolMovesNothingOut", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{2};
+		AddId(ctx, ids);
+
+		TArray<Id> source = ids;
+		TArray<Id> extracted;
+		ExtractIdsWith<FUnused>(ctx, source, extracted);
+		Expect(extracted.IsEmpty()).ToBeTrue();
+		Expect(Sorted(source)).ToEqual(Sorted(ids));
+
+		TArray<Id> withoutSource = ids;
+		TArray<Id> withoutExtracted;
+		ExtractIdsWithout<FUnused>(ctx, withoutSource, withoutExtracted);
+		Expect(Sorted(withoutExtracted)).ToEqual(Sorted(ids));
+		Expect(withoutSource.IsEmpty()).ToBeTrue();
+	});
+
+	It("ExcludeIdsInvalidRemovesRemovedIds", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{3};
+		AddId(ctx, ids);
+		RmId(ctx, ids[1], RmIdFlags::Instant);
+
+		TArray<Id> unstable = ids;
+		ExcludeIdsInvalid(ctx, unstable);
+		Expect(Sorted(unstable)).ToEqual(TArray<Id>{ids[0], ids[2]});
+
+		TArray<Id> stable = ids;
+		ExcludeIdsInvalidStable(ctx, stable);
+		Expect(stable).ToEqual(TArray<Id>{ids[0], ids[2]});
+	});
+
+	It("CanFilterCRemovedMarker", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{3};
+		AddId(ctx, ids);
+		AddTags(ctx, ids[0], true, false, false);
+		RmId(ctx, ids[0]);
+		RmId(ctx, ids[2]);
+
+		const TArray<Id> removed = FindAllIdsWith<CRemoved>(ctx);
+		Expect(Sorted(removed)).ToEqual(TArray<Id>{ids[0], ids[2]});
+
+		FlushDeferredRemovals(ctx);
+		Expect(FindAllIdsWith<CRemoved>(ctx).IsEmpty()).ToBeTrue();
 	});
 });

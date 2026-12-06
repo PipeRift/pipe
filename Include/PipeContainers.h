@@ -1405,8 +1405,8 @@ namespace p
 		{
 			const i32 lastIndex   = index + count;
 			const i32 countToPull = Super::size - lastIndex;
-			DestroyItems(Super::data + index, count);
 			MoveItems(Super::data + index, countToPull, Super::data + lastIndex);
+			DestroyItems(Super::data + Super::size - count, count);
 			Super::size -= count;
 
 			/// @OPTIMIZE: Shrinking can be combined to avoid moving trailing elements twice
@@ -2474,6 +2474,20 @@ namespace p
 		void ForEachFalse(Fn fn) const
 		{
 			details::ForEach<false>(Data(), Size(), fn);
+		}
+
+		/** Visits every index whose bit is set, highest first. */
+		template<typename Fn>
+		void ForEachTrueReverse(Fn fn) const
+		{
+			details::ForEachReverse<true>(Data(), Size(), fn);
+		}
+
+		/** Visits every index whose bit is clear, highest first. */
+		template<typename Fn>
+		void ForEachFalseReverse(Fn fn) const
+		{
+			details::ForEachReverse<false>(Data(), Size(), fn);
 		}
 
 		// @return the number of bits reserved on the buffer

@@ -11,9 +11,9 @@
 
 namespace p
 {
-	Id IdFromString(String str, IdContext* context)
+	Id IdFromString(StringView str, IdContext* context)
 	{
-		if (str == "NoId")
+		if (str.empty() || str == "NoId")
 		{
 			return NoId;
 		}
@@ -42,7 +42,7 @@ namespace p
 	}
 
 
-	IdRegistry::IdRegistry(IdRegistry&& other)
+	IdRegistry::IdRegistry(IdRegistry&& other) : arena{other.arena}
 	{
 		std::unique_lock lock{other.mutex};
 		entities         = Move(other.entities);
@@ -50,6 +50,10 @@ namespace p
 		deferredRemovals = Move(other.deferredRemovals);
 	}
 	IdRegistry::IdRegistry(const IdRegistry& other)
+	    : entities{*other.arena}
+	    , available{*other.arena}
+	    , deferredRemovals{*other.arena}
+	    , arena{other.arena}
 	{
 		std::shared_lock lock{other.mutex};
 		entities         = other.entities;
@@ -58,18 +62,26 @@ namespace p
 	}
 	IdRegistry& IdRegistry::operator=(IdRegistry&& other)
 	{
-		std::unique_lock lock{other.mutex};
-		entities         = Move(other.entities);
-		available        = Move(other.available);
-		deferredRemovals = Move(other.deferredRemovals);
+		if (this != &other)
+		{
+			std::unique_lock lock{other.mutex};
+			arena            = other.arena;
+			entities         = Move(other.entities);
+			available        = Move(other.available);
+			deferredRemovals = Move(other.deferredRemovals);
+		}
 		return *this;
 	}
 	IdRegistry& IdRegistry::operator=(const IdRegistry& other)
 	{
-		std::shared_lock lock{other.mutex};
-		entities         = other.entities;
-		available        = other.available;
-		deferredRemovals = other.deferredRemovals;
+		if (this != &other)
+		{
+			std::shared_lock lock{other.mutex};
+			arena            = other.arena;
+			entities         = other.entities;
+			available        = other.available;
+			deferredRemovals = other.deferredRemovals;
+		}
 		return *this;
 	}
 
@@ -155,12 +167,13 @@ namespace p
 	{
 		if (deferredRemovals.Size() > 0)
 		{
+			std::unique_lock lock{mutex};
 			available.ReserveMore(deferredRemovals.Size());
 			for (Id id : deferredRemovals)
 			{
 				available.Add(id.GetIndex());
 			}
-			deferredRemovals.Clear();
+			deferredRemovals.Clear(Shrink::No);
 			return true;
 		}
 		return false;
@@ -186,13 +199,19 @@ namespace p
 		std::shared_lock lock{mutex};
 		if (entities.IsValidIndex(idx))
 		{
-			return entities[p::i32(idx)].GetVersion();
+			// Removed slots store an invalid index and must not resolve to a version.
+			const Id stored = entities[p::i32(idx)];
+			if (stored.GetIndex() == idx)
+			{
+				return stored.GetVersion();
+			}
 		}
 		return TOptional<Version>{};
 	}
 
 	u32 IdRegistry::Size() const
 	{
+		std::shared_lock lock{mutex};
 		return entities.Size() - available.Size() - deferredRemovals.Size();
 	}
 
@@ -331,7 +350,8 @@ namespace p
 			RemoveIgnoredEntities(pendingInspection);
 			GetIdChildren(context, pendingInspection, currentLinked);
 			children.Append(currentLinked);
-			pendingInspection = Move(currentLinked);
+			Swap(pendingInspection, currentLinked);
+			currentLinked.Clear(Shrink::No);
 		}
 	}
 
@@ -342,7 +362,7 @@ namespace p
 		{
 			if (access.Has<CNotSerialized>(entities[i]))
 			{
-				entities.RemoveAtSwapUnsafe(i);
+				entities.RemoveAtSwapUnsafe(i, Shrink::No);
 				--i;
 			}
 		}
@@ -363,9 +383,10 @@ namespace p
 		auto* entityReader = p::Cast<EntityReader>(&r);
 		if (P_EnsureMsg(entityReader, "Serializing an ecs Id without an EntityReader")) [[likely]]
 		{
-			i32 dataId;
+			i32 dataId = NO_INDEX;
 			entityReader->Serialize(dataId);
-			val = dataId >= 0 ? entityReader->GetIds()[dataId] : NoId;
+			val =
+			    entityReader->GetIds().IsValidIndex(dataId) ? entityReader->GetIds()[dataId] : NoId;
 		}
 	}
 
@@ -382,12 +403,11 @@ namespace p
 
 	IPool::Iterator IPool::begin() const
 	{
-		const TArray<Id>& idList = GetIdList();
-		return Iterator{idList, static_cast<Index>(idList.Size())};
+		return Iterator{GetIdList(), 0};
 	}
 	IPool::Iterator IPool::end() const
 	{
-		return Iterator{GetIdList(), {}};
+		return Iterator{GetIdList(), GetIdList().Size()};
 	}
 	IPool::Iterator IPool::cbegin() const
 	{
@@ -415,12 +435,11 @@ namespace p
 	}
 
 
-	ComponentPool::ComponentPool(TypeId typeId, PoolRemovePolicy removePolicy)
+	ComponentPool::ComponentPool(TypeId typeId)
 	    : IPool(typeId)
 	    , idIndices{GetCurrentArena()}
 	    , idList{GetCurrentArena()}
 	    , arena{&GetCurrentArena()}
-	    , removePolicy{removePolicy}
 	{
 		BindOnPageAllocated();
 	}
@@ -430,7 +449,6 @@ namespace p
 	    , idIndices{GetCurrentArena()}
 	    , idList{GetCurrentArena()}
 	    , arena{&GetCurrentArena()}
-	    , removePolicy{other.removePolicy}
 	{
 		typeId = other.typeId;
 		BindOnPageAllocated();
@@ -452,27 +470,28 @@ namespace p
 		BindOnPageAllocated();
 		arena            = other.arena;
 		lastRemovedIndex = Exchange(other.lastRemovedIndex, NO_INDEX);
-		removePolicy     = other.removePolicy;
 		typeId           = other.typeId;
 	}
 
 	ComponentPool& ComponentPool::operator=(const ComponentPool& other) noexcept
 	{
-		typeId       = other.typeId;
-		idIndices    = TPageBuffer<i32, 4096>{GetCurrentArena()};
-		idList       = TArray<Id>{GetCurrentArena()};
-		arena        = &GetCurrentArena();
-		removePolicy = other.removePolicy;
-		typeId       = other.typeId;
-		BindOnPageAllocated();
-		idList.Reserve(other.idList.Size());
-		idIndices.Reserve(other.idIndices.Capacity());
-		for (i32 i = 0; i < other.Size(); ++i)
+		if (this != &other)
 		{
-			const Id id = other.idList[i];
-			if (id.GetVersion() != NoIdVersion)
+			typeId           = other.typeId;
+			idIndices        = TPageBuffer<i32, 4096>{GetCurrentArena()};
+			idList           = TArray<Id>{GetCurrentArena()};
+			arena            = &GetCurrentArena();
+			lastRemovedIndex = NO_INDEX;
+			BindOnPageAllocated();
+			idList.Reserve(other.idList.Size());
+			idIndices.Reserve(other.idIndices.Capacity());
+			for (i32 i = 0; i < other.Size(); ++i)
 			{
-				EmplaceId(id, true);
+				const Id id = other.idList[i];
+				if (id.GetVersion() != NoIdVersion)
+				{
+					EmplaceId(id, true);
+				}
 			}
 		}
 		return *this;
@@ -480,13 +499,15 @@ namespace p
 
 	ComponentPool& ComponentPool::operator=(ComponentPool&& other) noexcept
 	{
-		typeId           = other.typeId;
-		idIndices        = Move(other.idIndices);
-		idList           = Move(other.idList);
-		arena            = other.arena;
-		lastRemovedIndex = Exchange(other.lastRemovedIndex, NO_INDEX);
-		removePolicy     = other.removePolicy;
-		typeId           = other.typeId;
+		if (this != &other)
+		{
+			typeId           = other.typeId;
+			idIndices        = Move(other.idIndices);
+			idList           = Move(other.idList);
+			arena            = other.arena;
+			lastRemovedIndex = Exchange(other.lastRemovedIndex, NO_INDEX);
+			BindOnPageAllocated();
+		}
 		return *this;
 	}
 
@@ -494,21 +515,23 @@ namespace p
 	{
 		P_CheckMsg(!Has(id), "Set already contains entity");
 		const auto idIndex = id.GetIndex();
+		idIndices.Reserve(idIndex + 1);
 
 		if (lastRemovedIndex != NO_INDEX && !forceBack)
 		{
-			const i32 index = lastRemovedIndex;
-			idIndices.Insert(idIndex, i32(index));
-			idList[index]    = id;
-			lastRemovedIndex = NO_INDEX;
+			const i32 index      = lastRemovedIndex;
+			const Index nextFree = idList[index].GetIndex();
+			lastRemovedIndex     = (nextFree == Id::indexMask) ? NO_INDEX : i32(nextFree);
+			idIndices.Insert(idIndex, index);
+			idList[index] = id;
 			return index;
 		}
 		else
 		{
-			idIndices.Reserve(idIndex + 1);
-			idIndices.Insert(idIndex, idList.Size());
+			const i32 index = idList.Size();
+			idIndices.Insert(idIndex, index);
 			idList.Add(id);
-			return idList.Size() - 1;
+			return index;
 		}
 	}
 
@@ -517,20 +540,19 @@ namespace p
 		const Index index = id.GetIndex();
 		i32& idIndex      = idIndices[index];
 
-		idList[idIndex]  = MakeId(index, NoIdVersion);    // Mark invalid but keep index
+		idList[idIndex]  = MakeId(Index(lastRemovedIndex), NoIdVersion);
 		lastRemovedIndex = idIndex;
 		idIndex          = NO_INDEX;
 	}
 
 	void ComponentPool::PopSwapId(Id id)
 	{
-		i32& idIndex = idIndices[id.GetIndex()];
-		idList.RemoveAtSwapUnsafe(idIndex);
-
-		i32& lastIndex = idIndices[idList.Last().GetIndex()];
-		// Move last element to current index
-		idIndex   = lastIndex;
-		lastIndex = NO_INDEX;
+		i32& removedSlot = idIndices[id.GetIndex()];
+		const i32 slot   = removedSlot;
+		const Id lastId  = idList.Last();
+		idList.RemoveAtSwapUnsafe(slot, Shrink::No);
+		idIndices[lastId.GetIndex()] = slot;
+		removedSlot                  = NO_INDEX;
 	}
 
 	void ComponentPool::ClearIds()
@@ -619,6 +641,7 @@ namespace p
 		componentId = other.componentId;
 		if (other.pool)
 		{
+			P_CheckMsg(other.pool->IsCopyable(), "Pool can't be copied to another context");
 			pool = other.pool->Clone();
 		}
 	}
@@ -631,34 +654,22 @@ namespace p
 	}
 	PoolInstance& PoolInstance::operator=(const PoolInstance& other)
 	{
-		componentId = other.componentId;
-		pool.Reset();
-		if (other.pool)
+		if (this != &other)
 		{
-			pool = other.pool->Clone();
+			componentId = other.componentId;
+			pool.Reset();
+			if (other.pool)
+			{
+				pool = other.pool->Clone();
+			}
 		}
 		return *this;
 	}
 
-	TypeId PoolInstance::GetId() const
-	{
-		return componentId;
-	}
-
-	IPool* PoolInstance::GetPool() const
-	{
-		return pool.Get();
-	}
-
-	bool PoolInstance::operator<(const PoolInstance& other) const
-	{
-		return componentId.GetId() < other.componentId.GetId();
-	}
-
 
 	IdContext::IdContext(Arena& arena)
-	    : componentArena{MakeUnique<PTArena>(GetCurrentArena(), "ECS Components")}
-	    , staticArena{MakeUnique<PTArena>(GetCurrentArena(), "ECS Statics")}
+	    : componentArena{MakeUnique<PTArena>(arena, "ECS Components")}
+	    , staticArena{MakeUnique<PTArena>(arena, "ECS Statics")}
 	    , arena{&arena}
 	    , idRegistry{arena}
 	    , pools{arena}
@@ -668,8 +679,8 @@ namespace p
 	}
 
 	IdContext::IdContext(const IdContext& other) noexcept
-	    : componentArena{MakeUnique<PTArena>(GetCurrentArena(), "ECS Components")}
-	    , staticArena{MakeUnique<PTArena>(GetCurrentArena(), "ECS Statics")}
+	    : componentArena{MakeUnique<PTArena>(*other.arena, "ECS Components")}
+	    , staticArena{MakeUnique<PTArena>(*other.arena, "ECS Statics")}
 	    , arena{other.arena}
 	    , idRegistry{*other.arena}
 	    , pools{*other.arena}
@@ -686,6 +697,8 @@ namespace p
 	    , statics{*other.arena}
 	{
 		MoveFrom(Move(other));
+		other.componentArena = MakeUnique<PTArena>(*other.arena, "ECS Components");
+		other.staticArena    = MakeUnique<PTArena>(*other.arena, "ECS Statics");
 	}
 	IdContext& IdContext::operator=(const IdContext& other) noexcept
 	{
@@ -701,8 +714,8 @@ namespace p
 		if (this != &other)
 		{
 			Reset();
-			componentArena = Move(other.componentArena);
-			staticArena    = Move(other.staticArena);
+			componentArena.Swap(other.componentArena);
+			staticArena.Swap(other.staticArena);
 			MoveFrom(Move(other));
 		}
 		return *this;
@@ -727,15 +740,16 @@ namespace p
 
 	IPool* IdContext::GetPool(TypeId componentId) const
 	{
-		const i32 index = pools.FindSorted(PoolInstance{componentId, {}});
+		const i32 index = pools.FindSorted(componentId, SortLessPools{});
 		return index != NO_INDEX ? pools[index].GetPool() : nullptr;
 	}
 
 	void IdContext::GetPools(TView<const TypeId> typeIds, TArray<IPool*>& outPools) const
 	{
+		outPools.ReserveMore(typeIds.Size());
 		for (const TypeId componentId : typeIds)
 		{
-			const i32 index = pools.FindSorted(PoolInstance{componentId, {}});
+			const i32 index = pools.FindSorted(componentId, SortLessPools{});
 			if (index != NO_INDEX)
 			{
 				outPools.Add(pools[index].GetPool());
@@ -749,10 +763,12 @@ namespace p
 		idRegistry = other.idRegistry;
 
 		// Copy component pools. Assume already sorted
+		pools.Reserve(other.pools.Size());
 		PushCurrentArena(*componentArena.Get());
 		for (const PoolInstance& otherInstance : other.pools)
 		{
-			if (otherInstance.pool->Size() > 0)
+			const IPool* pool = otherInstance.pool.Get();
+			if (pool->IsCopyable() && pool->Size() > 0)
 			{
 				pools.Add(PoolInstance{otherInstance});
 			}
@@ -772,10 +788,8 @@ namespace p
 		statics    = Move(other.statics);
 		arena      = other.arena;
 
+		// CRemoved is a facade over the registry: moved with the pools, rebound here.
 		AssurePool<CRemoved>().idRegistry = &idRegistry;
-
-		// TODO: Move statics
-		// TODO: Cache pools
 	}
 
 	bool IdContext::IsValid(Id id) const
@@ -859,11 +873,14 @@ namespace p
 
 	void ExcludeIdsWith(const IPool* pool, TArray<Id>& ids, Shrink shouldShrink)
 	{
-		for (i32 i = ids.Size() - 1; i >= 0; --i)
+		if (pool && pool->Size() > 0) [[likely]]
 		{
-			if (pool->Has(ids[i]))
+			for (i32 i = ids.Size() - 1; i >= 0; --i)
 			{
-				ids.RemoveAtSwapUnsafe(i);
+				if (pool->Has(ids[i]))
+				{
+					ids.RemoveAtSwapUnsafe(i, Shrink::No);
+				}
 			}
 		}
 		if (shouldShrink == Shrink::Yes)
@@ -874,19 +891,31 @@ namespace p
 
 	void ExcludeIdsWithStable(const IPool* pool, TArray<Id>& ids, Shrink shouldShrink)
 	{
-		ids.RemoveIf([pool](Id id)
+		if (pool && pool->Size() > 0) [[likely]]
 		{
-			return pool->Has(id);
-		}, shouldShrink);
+			ids.RemoveIf([pool](Id id)
+			{
+				return pool->Has(id);
+			}, shouldShrink);
+		}
+		else if (shouldShrink == Shrink::Yes)
+		{
+			ids.Shrink();
+		}
 	}
 
 	void ExcludeIdsWithout(const IPool* pool, TArray<Id>& ids, Shrink shouldShrink)
 	{
+		if (!pool || pool->Size() == 0)
+		{
+			ids.Clear(shouldShrink);
+			return;
+		}
 		for (i32 i = ids.Size() - 1; i >= 0; --i)
 		{
 			if (!pool->Has(ids[i]))
 			{
-				ids.RemoveAtSwapUnsafe(i);
+				ids.RemoveAtSwapUnsafe(i, Shrink::No);
 			}
 		}
 		if (shouldShrink == Shrink::Yes)
@@ -897,6 +926,11 @@ namespace p
 
 	void ExcludeIdsWithoutStable(const IPool* pool, TArray<Id>& ids, Shrink shouldShrink)
 	{
+		if (!pool || pool->Size() == 0)
+		{
+			ids.Clear(shouldShrink);
+			return;
+		}
 		ids.RemoveIf([pool](Id id)
 		{
 			return !pool->Has(id);
@@ -905,49 +939,63 @@ namespace p
 
 	void ExcludeIdsWithoutAny(TView<const IPool* const> pools, TArray<Id>& ids, Shrink shouldShrink)
 	{
-		BitArray hasCounts(ids.Size());
-		for (auto* pool : pools)
+		BitArray hasAny(ids.Size());
+		for (const IPool* pool : pools)
 		{
-			for (i32 i = 0; i < ids.Size(); ++i)
+			if (!pool)
 			{
-				if (!hasCounts.IsSet(i) && pool->Has(ids[i]))
-				{
-					hasCounts.SetTrue(i);
-				}
+				continue;
 			}
+			hasAny.ForEachFalse([&ids, &hasAny, pool](i32 index)
+			{
+				if (pool->Has(ids[index]))
+				{
+					hasAny.SetTrue(index);
+				}
+			});
 		}
 
-		for (i32 i = ids.Size() - 1; i >= 0; --i)
+		// Same as RemoveAtSwap, but optimized for this case
+		i32 live = ids.Size();
+		hasAny.ForEachFalseReverse([&ids, &live](i32 index)
 		{
-			if (hasCounts.IsSet(i))
+			--live;
+			if (index < live)
 			{
-				ids.RemoveAtSwapUnsafe(i);
+				p::Swap(ids[index], ids[live]);
 			}
-		}
+		});
+		ids.Resize(live, shouldShrink);
 	}
 
 	void ExcludeIdsWithoutAnyStable(
 	    TView<const IPool* const> pools, TArray<Id>& ids, Shrink shouldShrink)
 	{
-		BitArray hasCounts(ids.Size());
-		for (auto* pool : pools)
+		// Bit set = id has at least one of the components.
+		BitArray hasAny(ids.Size());
+		for (const IPool* pool : pools)
 		{
-			for (i32 i = 0; i < ids.Size(); ++i)
+			if (!pool)
 			{
-				if (!hasCounts.IsSet(i) && pool->Has(ids[i]))
-				{
-					hasCounts.SetTrue(i);
-				}
+				continue;
 			}
+			hasAny.ForEachFalse([&ids, &hasAny, pool](i32 index)
+			{
+				if (pool->Has(ids[index]))
+				{
+					hasAny.SetTrue(index);
+				}
+			});
 		}
 
-		for (i32 i = ids.Size() - 1; i >= 0; --i)
+		// Keep the matched ids in their relative order.
+		i32 write = 0;
+		hasAny.ForEachTrue([&ids, &write](i32 index)
 		{
-			if (hasCounts.IsSet(i))
-			{
-				ids.RemoveAtUnsafe(i);
-			}
-		}
+			ids[write] = ids[index];
+			++write;
+		});
+		ids.Resize(write, shouldShrink);
 	}
 
 	void FindIdsWith(const IPool* pool, TView<const Id> source, TArray<Id>& results)
@@ -1002,14 +1050,17 @@ namespace p
 	void ExtractIdsWith(
 	    const IPool* pool, TArray<Id>& source, TArray<Id>& results, Shrink shouldShrink)
 	{
-		results.ReserveMore(Min(i32(pool->Size()), source.Size()));
-		for (i32 i = source.Size() - 1; i >= 0; --i)
+		if (pool && pool->Size() > 0) [[likely]]
 		{
-			const Id id = source[i];
-			if (pool->Has(id))
+			results.ReserveMore(Min(i32(pool->Size()), source.Size()));
+			for (i32 i = source.Size() - 1; i >= 0; --i)
 			{
-				source.RemoveAtSwapUnsafe(i);
-				results.Add(id);
+				const Id id = source[i];
+				if (pool->Has(id))
+				{
+					source.RemoveAtSwapUnsafe(i, Shrink::No);
+					results.Add(id);
+				}
 			}
 		}
 		if (shouldShrink == Shrink::Yes)
@@ -1021,6 +1072,14 @@ namespace p
 	void ExtractIdsWithStable(
 	    const IPool* pool, TArray<Id>& source, TArray<Id>& results, Shrink shouldShrink)
 	{
+		if (!pool || pool->Size() == 0)
+		{
+			if (shouldShrink == Shrink::Yes)
+			{
+				source.Shrink();
+			}
+			return;
+		}
 		results.ReserveMore(Min(i32(pool->Size()), source.Size()));
 		source.RemoveIf([pool, &results](Id id)
 		{
@@ -1036,13 +1095,19 @@ namespace p
 	void ExtractIdsWithout(
 	    const IPool* pool, TArray<Id>& source, TArray<Id>& results, Shrink shouldShrink)
 	{
+		if (!pool || pool->Size() == 0)
+		{
+			results.Append(source);
+			source.Clear(shouldShrink);
+			return;
+		}
 		results.ReserveMore(source.Size());
 		for (i32 i = source.Size() - 1; i >= 0; --i)
 		{
 			const Id id = source[i];
 			if (!pool->Has(id))
 			{
-				source.RemoveAtSwapUnsafe(i);
+				source.RemoveAtSwapUnsafe(i, Shrink::No);
 				results.Add(id);
 			}
 		}
@@ -1055,7 +1120,13 @@ namespace p
 	void ExtractIdsWithoutStable(
 	    const IPool* pool, TArray<Id>& source, TArray<Id>& results, Shrink shouldShrink)
 	{
-		results.ReserveMore(Min(i32(pool->Size()), source.Size()));
+		if (!pool || pool->Size() == 0)
+		{
+			results.Append(source);
+			source.Clear(shouldShrink);
+			return;
+		}
+		results.ReserveMore(source.Size());
 		source.RemoveIf([pool, &results](Id id)
 		{
 			if (!pool->Has(id))
@@ -1117,7 +1188,13 @@ namespace p
 		{
 			if (pool) [[likely]]
 			{
-				ids.Append(pool->begin(), pool->end());
+				for (Id id : *pool)
+				{
+					if (!IsNone(id)) [[likely]]
+					{
+						ids.Add(id);
+					}
+				}
 			}
 		}
 	}
@@ -1137,7 +1214,10 @@ namespace p
 			{
 				for (Id id : *pool)
 				{
-					idsSet.Insert(id);
+					if (!IsNone(id)) [[likely]]
+					{
+						idsSet.Insert(id);
+					}
 				}
 			}
 		}
@@ -1147,13 +1227,24 @@ namespace p
 
 	Id GetFirstIdWith(TView<const IPool* const> pools)
 	{
-		if (pools.Size() == 1)
+		if (pools.IsEmpty())
+		{
+			return NoId;
+		}
+		else if (pools.Size() == 1)
 		{
 			const auto* pool = pools[0];
 			if (pool && pool->Size() > 0)
 			{
-				return *pool->begin();
+				for (Id id : *pool)
+				{
+					if (!IsNone(id)) [[likely]]
+					{
+						return id;
+					}
+				}
 			}
+			return NoId;
 		}
 		else
 		{
@@ -1235,7 +1326,11 @@ namespace p
 
 	bool FlushDeferredRemovals(IdContext& ctx)
 	{
-		TView<Id> ids = ctx.GetIdRegistry().GetDeferredRemovals();
+		TView<const Id> ids = ctx.GetIdRegistry().GetDeferredRemovals();
+		if (ids.IsEmpty())
+		{
+			return false;
+		}
 		for (auto& pool : ctx.GetPools())
 		{
 			pool.GetPool()->Remove(ids);
@@ -1246,15 +1341,27 @@ namespace p
 
 	void AttachId(TIdScopeRef<Writes<CChild, CParent>> access, Id parent, TView<const Id> children)
 	{
-		// Assign parent to children
-		children.Each([&access, parent](Id childId)
+		auto& childrenList = access.GetOrAdd<CParent>(parent).children;
+		// Worst case every child is accepted; this keeps appends from reallocating while
+		// `children` is being iterated.
+		childrenList.ReserveMore(children.Size());
+		children.Each([&access, &childrenList, parent](Id childId)
 		{
+			if (!P_EnsureMsg(childId != parent, "An entity can't be attached to itself"))
+			    [[unlikely]]
+			{
+				return;
+			}
+
 			if (auto* cChild = access.TryGet<CChild>(childId))
 			{
-				if (cChild->parent == parent
-				    || !P_EnsureMsg(IsNone(cChild->parent),
-				        "An entity trying to be attached already has a parent. Consider using "
-				        "TransferIdChildren()"))
+				if (cChild->parent == parent) [[unlikely]]    // Already attached
+				{
+					return;
+				}
+				else if (!P_EnsureMsg(IsNone(cChild->parent),
+				             "An entity trying to be attached already has a parent. Consider using "
+				             "TransferIdChildren()"))
 				{
 					return;
 				}
@@ -1264,34 +1371,52 @@ namespace p
 			{
 				access.Add<CChild>(childId).parent = parent;
 			}
+			childrenList.Add(childId);
 		});
-		access.GetOrAdd<CParent>(parent).children.Append(children);
 	}
 
 	void AttachIdAfter(
 	    TIdScopeRef<Writes<CChild, CParent>> access, Id parent, TView<Id> childrenIds, Id prevChild)
 	{
-		// Assign parent to children
-		childrenIds.Each([&access, parent](Id child)
+		TArray<Id> attached;
+		attached.Reserve(childrenIds.Size());
+		childrenIds.Each([&access, &attached, parent](Id child)
 		{
+			if (child == parent)
+			{
+				P_EnsureMsg(false, "An entity can't be attached to itself");
+				return;
+			}
+
 			if (auto* cChild = access.TryGet<CChild>(child))
 			{
-				if (P_EnsureMsg(IsNone(cChild->parent),
+				if (cChild->parent == parent)    // Already attached
+				{
+					return;
+				}
+				if (!P_EnsureMsg(IsNone(cChild->parent),
 				        "An entity trying to be attached already has a parent. Consider using "
 				        "TransferIdChildren()"))
 				{
-					cChild->parent = parent;
+					return;
 				}
+				cChild->parent = parent;
 			}
 			else
 			{
 				access.Add<CChild>(child).parent = parent;
 			}
+			attached.Add(child);
 		});
+
+		if (attached.IsEmpty())
+		{
+			return;
+		}
 
 		auto& childrenList  = access.GetOrAdd<CParent>(parent).children;
 		const i32 prevIndex = childrenList.FindIndex(prevChild);
-		childrenList.Insert(prevIndex + 1, childrenIds);
+		childrenList.Insert(prevIndex != NO_INDEX ? prevIndex + 1 : childrenList.Size(), attached);
 	}
 
 	void TransferIdChildren(
@@ -1420,19 +1545,28 @@ namespace p
 	void GetAllIdChildren(TIdScopeRef<CParent> access, TView<const Id> parentIds,
 	    TArray<Id>& outChildrenIds, i32 depth)
 	{
-		if (depth < 0)
+		if (depth == 0)
+		{
+			return;
+		}
+		else if (depth < 0)
 		{
 			depth = Limits<i32>::Max();
 		}
-		TArray<Id> currentLinked{};
-		TArray<Id> pendingInspection;
-		pendingInspection.Append(parentIds);
-		while (pendingInspection.Size() > 0 && depth > 0)
+
+		i32 firstSize = outChildrenIds.Size();
+		GetIdChildren(access, parentIds, outChildrenIds);
+		while (firstSize < outChildrenIds.Size() && --depth >= 1)
 		{
-			--depth;
-			GetIdChildren(access, pendingInspection, currentLinked);
-			outChildrenIds.Append(currentLinked);
-			pendingInspection = Move(currentLinked);
+			i32 lastSize = outChildrenIds.Size();
+			for (i32 i = firstSize; i < lastSize; ++i)
+			{
+				if (const auto* cParent = access.TryGet<const CParent>(outChildrenIds[i]))
+				{
+					outChildrenIds.Append(cParent->children);
+				}
+			}
+			firstSize = lastSize;
 		}
 	}
 
@@ -1569,56 +1703,24 @@ namespace p
 	{
 		outRoots.Clear(Shrink::No);
 
-		if (childrenIds.Size() == 0)
+		TArray<Id> parentIds;
+		if (!considerChildren)
 		{
-			return;
+			GetIdParent(scope, childrenIds, parentIds);
+			childrenIds = parentIds;
 		}
 
-		TArray<Id> currentIds;
-		if (considerChildren)
+		for (Id id : childrenIds)
 		{
-			currentIds.Assign(childrenIds);
-		}
-		else
-		{
-			// GetIdParent with duplicates
-			for (Id childId : childrenIds)
+			while (true)
 			{
-				const auto* child = scope.TryGet<const CChild>(childId);
-				if (child && !IsNone(child->parent))
+				const auto* child = scope.TryGet<const CChild>(id);
+				if (!child || IsNone(child->parent))
 				{
-					currentIds.Add(child->parent);
+					outRoots.AddUniqueSorted(id);
+					break;
 				}
-			}
-		}
-
-		while (currentIds.Size() > 0)
-		{
-			currentIds.Sort();
-
-			Id lastId = NoId;
-			for (i32 i = 0; i < currentIds.Size(); ++i)
-			{
-				Id& currentId = currentIds[i];
-				// Avoid checking the same ids on the same step since
-				// they are sorted
-				if (currentId == lastId)
-				{
-					continue;
-				}
-				lastId = currentId;
-
-				const auto* child = scope.TryGet<const CChild>(currentId);
-				if (!child || IsNone(child->parent))    // Current is Root
-				{
-					outRoots.AddUniqueSorted(currentId);
-					currentIds.RemoveAtSwap(i, Shrink::No);
-					--i;
-				}
-				else    // Current is not root
-				{
-					currentId = child->parent;
-				}
+				id = child->parent;
 			}
 		}
 	}

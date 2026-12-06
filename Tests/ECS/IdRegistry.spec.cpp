@@ -5,158 +5,201 @@
 
 
 using namespace p;
-using namespace std::chrono_literals;
 
 
-P_SPEC("ECS", []()
+P_SPEC("ECS.IdRegistry", []()
 {
-	Describe("IdRegistry", []()
+	It("CanCreateOne", []()
 	{
-		It("Can create one id", []()
+		IdRegistry ids;
+		Expect(ids.Size()).ToEqual(0);
+
+		const Id id = ids.Create();
+		Expect(id).ToNotEqual(NoId);
+		Expect(ids.IsValid(id)).ToBeTrue();
+		Expect(ids.WasRemoved(id)).ToBeFalse();
+		Expect(ids.Size()).ToEqual(1);
+	});
+
+	It("CanCreateMany", []()
+	{
+		IdRegistry ids;
+		TArray<Id> list{3};
+		ids.Create(list);
+
+		Expect(ids.Size()).ToEqual(3);
+		for (i32 i = 0; i < list.Size(); ++i)
 		{
-			IdRegistry ids;
-			Expect(ids.Size()).ToEqual(0);
-			Id id = ids.Create();
-			Expect(id).ToNotEqual(NoId);
-			Expect(ids.IsValid(id)).ToBeTrue();
-			Expect(ids.Size()).ToEqual(1);
-		});
+			Expect(list[i].GetIndex()).ToEqual(i);
+			Expect(ids.IsValid(list[i])).ToBeTrue();
+		}
+	});
 
-		It("Can remove one id", []()
+	It("CannotCreateDuplicateIndices", []()
+	{
+		IdRegistry ids;
+		TArray<Id> list{4};
+		ids.Create(list);
+
+		for (i32 i = 0; i < list.Size(); ++i)
 		{
-			IdRegistry ids;
-			Id id = ids.Create();
-			Expect(ids.Size()).ToEqual(1);
-			Expect(ids.RemoveInstant(id)).ToBeTrue();
-			Expect(ids.IsValid(id)).ToBeFalse();
-			Expect(ids.Size()).ToEqual(0);
-		});
-
-		It("Can create two and remove first", []()
-		{
-			IdRegistry ids;
-			Id id1 = ids.Create();
-			ids.Create();
-			Expect(ids.RemoveInstant(id1)).ToBeTrue();
-			Expect(ids.IsValid(id1)).ToBeFalse();
-			Expect(ids.Size()).ToEqual(1);
-		});
-
-		It("Can create two and remove last", []()
-		{
-			IdRegistry ids;
-			ids.Create();
-			Id id2 = ids.Create();
-			Expect(ids.RemoveInstant(id2)).ToBeTrue();
-			Expect(ids.IsValid(id2)).ToBeFalse();
-			Expect(ids.Size()).ToEqual(1);
-		});
-
-		It("Can remove one id (deferred)", []()
-		{
-			IdRegistry ids;
-			Id id = ids.Create();
-			Expect(ids.Size()).ToEqual(1);
-			Expect(ids.Remove(id)).ToBeTrue();
-			Expect(ids.IsValid(id)).ToBeFalse();
-			Expect(ids.Size()).ToEqual(0);
-		});
-
-		It("Can create two and remove first (deferred)", []()
-		{
-			IdRegistry ids;
-			Id id1 = ids.Create();
-			ids.Create();
-			Expect(ids.Remove(id1)).ToBeTrue();
-			Expect(ids.IsValid(id1)).ToBeFalse();
-			Expect(ids.Size()).ToEqual(1);
-		});
-
-		It("Can create two and remove last (deferred)", []()
-		{
-			IdRegistry ids;
-			ids.Create();
-			Id id2 = ids.Create();
-			Expect(ids.Remove(id2)).ToBeTrue();
-			Expect(ids.IsValid(id2)).ToBeFalse();
-			Expect(ids.Size()).ToEqual(1);
-		});
-
-		It("Removed id index gets reused", []()
-		{
-			IdRegistry ids;
-			ids.Create();
-			Id id = ids.Create();
-			ids.Create();
-			Expect(ids.RemoveInstant(id)).ToBeTrue();
-			Id id2 = ids.Create();
-			Expect(id2.GetIndex()).ToEqual(id.GetIndex());
-			Id id3 = ids.Create();
-			Expect(id3.GetIndex()).ToNotEqual(id.GetIndex());
-		});
-
-		It("Deferred removed id index doesn't get reused until flushed", []()
-		{
-			IdRegistry ids;
-			ids.Create();
-			Id id = ids.Create();
-			ids.Create();
-			Expect(ids.Remove(id)).ToBeTrue();
-			Id id2 = ids.Create();
-			Expect(id2.GetIndex()).ToNotEqual(id.GetIndex());
-			ids.FlushDeferredRemovals();
-			Id id3 = ids.Create();
-			Expect(id3.GetIndex()).ToEqual(id.GetIndex());
-			Id id4 = ids.Create();
-			Expect(id4.GetIndex()).ToNotEqual(id.GetIndex());
-		});
-
-		It("Can create many ids", []()
-		{
-			IdRegistry ids;
-			Expect(ids.Size()).ToEqual(0);
-
-			TArray<Id> list(3);
-			ids.Create(list);
-
-			Expect(ids.Size()).ToEqual(3);
-			for (i32 i = 0; i < list.Size(); ++i)
+			for (i32 j = i + 1; j < list.Size(); ++j)
 			{
-				Expect(list[i].GetIndex()).ToEqual(i);
-				Expect(ids.IsValid(list[i])).ToBeTrue();
+				Expect(list[i].GetIndex()).ToNotEqual(list[j].GetIndex());
 			}
-		});
+		}
+	});
 
-		It("Can remove many ids", []()
+	It("CanRemoveInstant", []()
+	{
+		IdRegistry ids;
+		const Id id = ids.Create();
+
+		Expect(ids.RemoveInstant(id)).ToBeTrue();
+		Expect(ids.IsValid(id)).ToBeFalse();
+		Expect(ids.WasRemoved(id)).ToBeTrue();
+		Expect(ids.Size()).ToEqual(0);
+	});
+
+	It("CannotRemoveUnknownId", []()
+	{
+		IdRegistry ids;
+		const Id id = ids.Create();
+		ids.RemoveInstant(id);
+
+		Expect(ids.RemoveInstant(id)).ToBeFalse();
+		Expect(ids.Remove(id)).ToBeFalse();
+		Expect(ids.RemoveInstant(NoId)).ToBeFalse();
+	});
+
+	It("CanRemoveMany", []()
+	{
+		IdRegistry ids;
+		TArray<Id> list{4};
+		ids.Create(list);
+
+		const TView<const Id> partial{list.Data(), list.Data() + 2};
+		Expect(ids.RemoveInstant(partial)).ToBeTrue();
+		Expect(ids.Size()).ToEqual(2);
+		Expect(ids.IsValid(list[0])).ToBeFalse();
+		Expect(ids.IsValid(list[1])).ToBeFalse();
+		Expect(ids.IsValid(list[2])).ToBeTrue();
+	});
+
+	It("CanRemoveDeferred", []()
+	{
+		IdRegistry ids;
+		const Id id = ids.Create();
+
+		Expect(ids.Remove(id)).ToBeTrue();
+		Expect(ids.IsValid(id)).ToBeFalse();
+		Expect(ids.Size()).ToEqual(0);
+		Expect(ids.GetDeferredRemovals().Size()).ToEqual(1);
+
+		Expect(ids.FlushDeferredRemovals()).ToBeTrue();
+		Expect(ids.GetDeferredRemovals().IsEmpty()).ToBeTrue();
+		Expect(ids.FlushDeferredRemovals()).ToBeFalse();
+	});
+
+	It("ReusesRemovedIndices", []()
+	{
+		IdRegistry ids;
+		ids.Create();
+		const Id id = ids.Create();
+		ids.Create();
+
+		ids.RemoveInstant(id);
+		const Id recycled = ids.Create();
+		Expect(recycled.GetIndex()).ToEqual(id.GetIndex());
+		Expect(recycled.GetVersion()).ToBeGreater(id.GetVersion());
+		Expect(ids.IsValid(recycled)).ToBeTrue();
+		Expect(ids.IsValid(id)).ToBeFalse();
+	});
+
+	It("ResolvesValidVersions", []()
+	{
+		IdRegistry ids;
+		Expect(ids.GetValidVersion(0).IsSet()).ToBeFalse();
+
+		const Id id = ids.Create();
+		const auto version = ids.GetValidVersion(id.GetIndex());
+		Expect(version.IsSet()).ToBeTrue();
+		Expect(*version).ToEqual(id.GetVersion());
+
+		ids.RemoveInstant(id);
+		Expect(ids.GetValidVersion(id.GetIndex()).IsSet()).ToBeFalse();
+	});
+
+	It("DoesNotReuseDeferredIndicesUntilFlushed", []()
+	{
+		IdRegistry ids;
+		ids.Create();
+		const Id id = ids.Create();
+		ids.Create();
+
+		ids.Remove(id);
+		const Id notRecycled = ids.Create();
+		Expect(notRecycled.GetIndex()).ToNotEqual(id.GetIndex());
+
+		ids.FlushDeferredRemovals();
+		const Id recycled = ids.Create();
+		Expect(recycled.GetIndex()).ToEqual(id.GetIndex());
+	});
+
+	It("CanVisitLiveIds", []()
+	{
+		IdRegistry ids;
+		TArray<Id> list{4};
+		ids.Create(list);
+		ids.RemoveInstant(list[1]);
+		ids.Remove(list[3]);
+		Expect(ids.Size()).ToEqual(2);
+
+		i32 visited = 0;
+		ids.Each([&visited](Id id)
 		{
-			IdRegistry ids;
-			TArray<Id> list(3);
-			ids.Create(list);
-			Expect(ids.Size()).ToEqual(3);
-
-			Expect(ids.RemoveInstant(list)).ToBeTrue();
-			Expect(ids.Size()).ToEqual(0);
-
-			for (i32 i = 0; i < list.Size(); ++i)
-			{
-				Expect(ids.IsValid(list[i])).ToBeFalse();
-			}
+			++visited;
 		});
+		Expect(visited).ToEqual(2);
+	});
 
-		It("Can remove many ids (deferred)", []()
-		{
-			IdRegistry ids;
-			TArray<Id> list(3);
-			ids.Create(list);
-			Expect(ids.Size()).ToEqual(3);
+	It("CanParseFormattedIds", []()
+	{
+		IdContext ctx;
+		const Id id = AddId(ctx);
+		const String text = ToString(id);
 
-			Expect(ids.Remove(list)).ToBeTrue();
-			Expect(ids.Size()).ToEqual(0);
+		Expect(IdFromString(text, &ctx)).ToEqual(id);
+		// Without a context the index alone can't resolve a version.
+		Expect(IdFromString(ToString(MakeId(id.GetIndex(), 0)), nullptr)).ToEqual(NoId);
+	});
 
-			for (i32 i = 0; i < list.Size(); ++i)
-			{
-				Expect(ids.IsValid(list[i])).ToBeFalse();
-			}
-		});
+	It("CanResolveIndexOnlyWithContext", []()
+	{
+		IdContext ctx;
+		const Id id = AddId(ctx);
+		const String indexOnly = ToString(MakeId(id.GetIndex(), 0));
+
+		Expect(IdFromString(indexOnly, &ctx)).ToEqual(id);
+	});
+
+	It("CannotParseInvalidIds", []()
+	{
+		IdContext ctx;
+		AddId(ctx);
+
+		Expect(IdFromString("NoId", &ctx)).ToEqual(NoId);
+		Expect(IdFromString("", &ctx)).ToEqual(NoId);
+		Expect(IdFromString("garbage", &ctx)).ToEqual(NoId);
+		Expect(IdFromString("1:", nullptr)).ToEqual(NoId);
+		Expect(IdFromString(":2", nullptr)).ToEqual(NoId);
+	});
+
+	It("FormatsAndRoundtripsIdToString", []()
+	{
+		const Id id = MakeId(5, 3);
+		Expect(ToString(id) == String{"5:3"}).ToBeTrue();
+		Expect(ToString(MakeId(5, 0)) == String{"5"}).ToBeTrue();
+		Expect(ToString(NoId) == String{"NoId"}).ToBeTrue();
 	});
 });

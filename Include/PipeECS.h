@@ -176,7 +176,7 @@ namespace p
 	 * If a context is provided, providing the index alone as a number will resolve its last
 	 * valid version
 	 */
-	P_API Id IdFromString(String str, IdContext* context);
+	P_API Id IdFromString(StringView str, IdContext* context);
 #pragma endregion Ids
 
 
@@ -203,9 +203,6 @@ namespace p
 		static_assert((value & (value - 1)) == 0, "Component pageSize must be a power of two");
 	};
 
-	template<typename T>
-	inline constexpr p::i32 ComponentPageSize = TComponentPageSize<T>::value;
-
 
 	template<typename T>
 	struct CMdfdWithLast
@@ -213,7 +210,7 @@ namespace p
 		P_STRUCT(CMdfdWithLast, TF_NotSerialized)
 
 		/** Copies inherit the component's page size. */
-		static constexpr p::i32 pageSize = ComponentPageSize<T>;
+		static constexpr p::i32 pageSize = TComponentPageSize<T>::value;
 
 		P_PROP(Last)
 		T Last;
@@ -476,9 +473,27 @@ namespace p
 #pragma region Pools
 	enum class PoolRemovePolicy : u8
 	{
+		// Moves the last component into the removed slot.
 		Swap,
+		// Destroys the component and keeps its slot as a tombstone for reuse.
 		InPlace
 	};
+
+	/** Removal policy of a component's pool. Components override it with a
+	 * `static constexpr PoolRemovePolicy removePolicy = ...;` member; default is InPlace. */
+	template<typename T>
+	struct TComponentRemovePolicy
+	{
+		static constexpr PoolRemovePolicy value = PoolRemovePolicy::InPlace;
+	};
+
+	template<typename T>
+	requires requires { T::removePolicy; }
+	struct TComponentRemovePolicy<T>
+	{
+		static constexpr PoolRemovePolicy value = PoolRemovePolicy(T::removePolicy);
+	};
+
 
 	/** Iterates the Ids contained in a pool */
 	struct P_API PoolIterator final
@@ -491,7 +506,7 @@ namespace p
 
 	private:
 		const TArray<Id>* idList = nullptr;
-		difference_type offset   = 0;
+		difference_type offset   = NO_INDEX;
 
 
 	public:
@@ -504,7 +519,7 @@ namespace p
 
 		PoolIterator& operator++()
 		{
-			return --offset, *this;
+			return ++offset, *this;
 		}
 
 		PoolIterator operator++(int)
@@ -515,7 +530,7 @@ namespace p
 
 		PoolIterator& operator--()
 		{
-			return ++offset, *this;
+			return --offset, *this;
 		}
 
 		PoolIterator operator--(int)
@@ -526,7 +541,7 @@ namespace p
 
 		PoolIterator& operator+=(const difference_type value)
 		{
-			offset -= value;
+			offset += value;
 			return *this;
 		}
 
@@ -548,7 +563,7 @@ namespace p
 
 		difference_type operator-(const PoolIterator& other) const
 		{
-			return other.offset - offset;
+			return offset - other.offset;
 		}
 
 		bool operator==(const PoolIterator& other) const
@@ -558,12 +573,12 @@ namespace p
 
 		auto operator<=>(const PoolIterator& other) const
 		{
-			return other.offset <=> offset;
+			return offset <=> other.offset;
 		}
 
 		reference operator[](const difference_type value) const
 		{
-			return idList->Data()[Index() - value];
+			return idList->Data()[Index() + value];
 		}
 
 		pointer operator->() const
@@ -578,7 +593,7 @@ namespace p
 
 		constexpr difference_type Index() const noexcept
 		{
-			return offset - 1;
+			return offset;
 		}
 	};
 
@@ -609,14 +624,23 @@ namespace p
 		virtual TUniquePtr<IPool> Clone()              = 0;
 		virtual const TArray<Id>& GetIdList() const    = 0;
 
+		/** @return true when the pool holds no components. */
 		bool IsEmpty() const
 		{
-			return Size() > 0;
+			return Size() <= 0;
 		}
 
 		TypeId GetTypeId() const
 		{
 			return typeId;
+		}
+
+		/** @return true when this pool's state can be deep-copied into another context.
+		 * Pools without copyable state of their own (CRemoved is a view over IdRegistry)
+		 * return false and are recreated in the destination instead. */
+		virtual bool IsCopyable() const
+		{
+			return true;
 		}
 
 		// Standard functions:
@@ -641,10 +665,9 @@ namespace p
 		TArray<Id> idList;
 		Arena* arena         = nullptr;
 		i32 lastRemovedIndex = NO_INDEX;
-		PoolRemovePolicy removePolicy;
 
 
-		ComponentPool(TypeId typeId, PoolRemovePolicy removePolicy);
+		ComponentPool(TypeId typeId);
 		ComponentPool(const ComponentPool& other);
 		ComponentPool(ComponentPool&& other) noexcept;
 		ComponentPool& operator=(const ComponentPool& other) noexcept;
@@ -685,11 +708,6 @@ namespace p
 			return idList.Size();
 		}
 
-		bool IsEmpty() const
-		{
-			return Size() > 0;
-		}
-
 		const TArray<Id>& GetIdList() const override
 		{
 			return idList;
@@ -715,23 +733,23 @@ namespace p
 	struct TPool : public ComponentPool
 	{
 	private:
-		TPageBuffer<T, ComponentPageSize<T>> data;
+		TPageBuffer<T, TComponentPageSize<T>::value> data;
 
 
 	public:
-		TPool(p::IdContext& ctx)
-		    : ComponentPool(p::GetTypeId<T>(), PoolRemovePolicy::InPlace), data{GetCurrentArena()}
-		{}
-		TPool(const TPool& other) : ComponentPool(other), data{GetCurrentArena()}
+		static constexpr PoolRemovePolicy removePolicy = TComponentRemovePolicy<Mut<T>>::value;
+
+		TPool(p::IdContext& ctx) : ComponentPool(p::GetTypeId<T>()), data{*arena} {}
+		TPool(const TPool& other) : ComponentPool(other), data{*arena}
 		{
 			if constexpr (!p::IsEmpty<T>)
 			{
-				data.Reserve(other.data.Capacity());
+				data.Reserve(Size());
 				i32 u = 0;
-				for (i32 i = 0; i < other.Size(); ++i, ++u)
+				for (i32 i = 0; i < other.Size(); ++i)
 				{
 					const Id id = other.idList[i];
-					if (id != NoId)
+					if (!IsNone(id))
 					{
 						if constexpr (IsCopyConstructible<T>)
 						{
@@ -741,34 +759,51 @@ namespace p
 						{
 							data.Insert(u);
 						}
+						++u;
 					}
 				}
 			}
 		}
+		TPool(TPool&& other) noexcept : ComponentPool(Move(other)), data{Move(other.data)} {}
 		TPool& operator=(const TPool& other)
 		{
-			ComponentPool::operator=(other);
-			data = TPageBuffer<T, ComponentPageSize<T>>{GetCurrentArena()};
-
-			if constexpr (!p::IsEmpty<T>)
+			if (this != &other)
 			{
-				data.Reserve(other.data.Capacity());
-				i32 u = 0;
-				for (i32 i = 0; i < other.Size(); ++i, ++u)
+				Clear();
+				ComponentPool::operator=(other);
+				data = TPageBuffer<T, TComponentPageSize<T>::value>{*arena};
+
+				if constexpr (!p::IsEmpty<T>)
 				{
-					const Id id = other.idList[i];
-					if (id != NoId)
+					data.Reserve(Size());
+					i32 u = 0;
+					for (i32 i = 0; i < other.Size(); ++i)
 					{
-						if constexpr (IsCopyConstructible<T>)
+						const Id id = other.idList[i];
+						if (!IsNone(id))
 						{
-							data.Insert(u, other.data[i]);
-						}
-						else
-						{
-							data.Insert(u);
+							if constexpr (IsCopyConstructible<T>)
+							{
+								data.Insert(u, other.data[i]);
+							}
+							else
+							{
+								data.Insert(u);
+							}
+							++u;
 						}
 					}
 				}
+			}
+			return *this;
+		}
+		TPool& operator=(TPool&& other) noexcept
+		{
+			if (this != &other)
+			{
+				Clear();
+				ComponentPool::operator=(Move(other));
+				data = Move(other.data);
 			}
 			return *this;
 		}
@@ -816,20 +851,16 @@ namespace p
 		void Add(It first, It last, const T& value = {}) requires(IsCopyConstructible<T>)
 		{
 			const sizet numToAdd = std::distance(first, last);
-
-			TArray<Id> ids;
-			ids.Reserve(numToAdd);
-			for (It it = first; it != last; ++it)
+			const sizet newSize  = Size() + numToAdd;
+			idList.Reserve(newSize);
+			if constexpr (!p::IsEmpty<T>)
 			{
-				ids.Add(*it);
+				data.Reserve(newSize);
 			}
 
-			const sizet newSize = Size() + numToAdd;
-			idList.Reserve(newSize);
-			data.Reserve(newSize);
-
-			for (Id id : ids)
+			for (It it = first; it != last; ++it)
 			{
+				const Id id = *it;
 				if (Has(id))
 				{
 					if constexpr (!p::IsEmpty<T>)
@@ -839,7 +870,7 @@ namespace p
 				}
 				else
 				{
-					const auto index = EmplaceId(id, true);
+					const auto index = EmplaceId(id, false);
 					if constexpr (!p::IsEmpty<T>)
 					{
 						data.Insert(index, value);
@@ -853,20 +884,16 @@ namespace p
 		    requires(IsSame<std::decay_t<typename std::iterator_traits<CIt>::value_type>, T>)
 		{
 			const sizet numToAdd = std::distance(first, last);
-
-			TArray<Id> ids;
-			ids.Reserve(numToAdd);
-			for (It it = first; it != last; ++it)
+			const sizet newSize  = Size() + numToAdd;
+			idList.Reserve(newSize);
+			if constexpr (!p::IsEmpty<T>)
 			{
-				ids.Add(*it);
+				data.Reserve(newSize);
 			}
 
-			const sizet newSize = Size() + numToAdd;
-			idList.Reserve(newSize);
-			data.Reserve(newSize);
-
-			for (Id id : ids)
+			for (It it = first; it != last; ++it, ++from)
 			{
+				const Id id = *it;
 				if (Has(id))
 				{
 					if constexpr (!IsCopyConstructible<T>)
@@ -881,18 +908,20 @@ namespace p
 				}
 				else
 				{
-					const auto index = EmplaceId(id, true);
-					if constexpr (!IsCopyConstructible<T>)
+					const auto index = EmplaceId(id, false);
+					if constexpr (!p::IsEmpty<T>)
 					{
-						// Ignore reference value since we can only move
-						data.Insert(index, {});
-					}
-					else
-					{
-						data.Insert(index, *from);
+						if constexpr (!IsCopyConstructible<T>)
+						{
+							// Ignore reference value since we can only move
+							data.Insert(index, {});
+						}
+						else
+						{
+							data.Insert(index, *from);
+						}
 					}
 				}
-				++from;
 			}
 		}
 
@@ -909,7 +938,7 @@ namespace p
 		void RemoveUnsafe(Id id) override
 		{
 			P_Check(Has(id));
-			if (removePolicy == PoolRemovePolicy::InPlace)
+			if constexpr (removePolicy == PoolRemovePolicy::InPlace)
 			{
 				Pop(id);
 			}
@@ -922,7 +951,7 @@ namespace p
 		i32 Remove(TView<const Id> ids) override
 		{
 			i32 removed = 0;
-			if (removePolicy == PoolRemovePolicy::InPlace)
+			if constexpr (removePolicy == PoolRemovePolicy::InPlace)
 			{
 				for (Id id : ids)
 				{
@@ -949,7 +978,7 @@ namespace p
 
 		void RemoveUnsafe(TView<const Id> ids) override
 		{
-			if (removePolicy == PoolRemovePolicy::InPlace)
+			if constexpr (removePolicy == PoolRemovePolicy::InPlace)
 			{
 				for (Id id : ids)
 				{
@@ -1036,18 +1065,34 @@ namespace p
 		void Shrink()
 		{
 			idList.Shrink();
-			data.Shrink(idList.Size());
+			if constexpr (!p::IsEmpty<T>)
+			{
+				data.Shrink(idList.Size());
+			}
 		}
 
 		void Clear() override
 		{
 			if constexpr (!p::IsEmpty<T>)
 			{
-				for (i32 i = 0; i < Size(); ++i)
+				if constexpr (!IsTriviallyDestructible<T>)
 				{
-					if (idList[i].GetVersion() != NoIdVersion)
+					if (lastRemovedIndex == NO_INDEX)
 					{
-						data.RemoveAt(i);
+						for (i32 i = 0; i < Size(); ++i)
+						{
+							data.RemoveAt(i);
+						}
+					}
+					else
+					{
+						for (i32 i = 0; i < Size(); ++i)
+						{
+							if (!IsNone(idList[i]))
+							{
+								data.RemoveAt(i);
+							}
+						}
 					}
 				}
 				data.Clear();
@@ -1059,29 +1104,29 @@ namespace p
 		void Compact()
 		{
 			i32 from = idList.Size();
-			for (; from && idList[from - 1].GetVersion() == NoIdVersion; --from)
+			for (; from && IsNone(idList[from - 1]); --from)
 			{}
 
 			for (i32 to = lastRemovedIndex; to != NO_INDEX && from;)
 			{
+				const Index nextFree = idList[to].GetIndex();
 				if (to < from)
 				{
 					--from;
 
 					if constexpr (!p::IsEmpty<T>)
 					{
-						std::uninitialized_move_n(&data[from], 1, &data[to]);
+						data.Insert(to, p::Move(data[from]));
+						data.RemoveAt(from);
 					}
 
-					auto& listTo = idList[i32(to)];
-					p::Swap(idList[from], listTo);
+					idList[to]                       = idList[from];
+					idIndices[idList[to].GetIndex()] = to;
 
-					idIndices[listTo.GetIndex()] = to;
-					to                           = from;
-
-					for (; from && idList[from - 1].GetVersion() == NoIdVersion; --from)
+					for (; from && IsNone(idList[from - 1]); --from)
 					{}
 				}
+				to = (nextFree == Id::indexMask) ? NO_INDEX : i32(nextFree);
 			}
 
 			lastRemovedIndex = NO_INDEX;
@@ -1092,13 +1137,20 @@ namespace p
 		{
 			P_CheckMsg(Has(a), "Set does not contain entity");
 			P_CheckMsg(Has(b), "Set does not contain entity");
+			if (a == b)
+			{
+				return;
+			}
 
 			i32& aListIdx = idIndices[a.GetIndex()];
 			i32& bListIdx = idIndices[b.GetIndex()];
 
 			p::Swap(idList[aListIdx], idList[bListIdx]);
 			p::Swap(aListIdx, bListIdx);
-			data.Swap(aListIdx, bListIdx);
+			if constexpr (!p::IsEmpty<T>)
+			{
+				data.Swap(aListIdx, bListIdx);
+			}
 		}
 
 	private:
@@ -1106,8 +1158,12 @@ namespace p
 		{
 			if constexpr (!p::IsEmpty<T>)
 			{
+				const i32 index     = GetIndexFromId(id);
 				const i32 lastIndex = Size() - 1u;
-				data.Swap(GetIndexFromId(id), lastIndex);
+				if (index != lastIndex)
+				{
+					data.Swap(index, lastIndex);
+				}
 				data.RemoveAt(lastIndex);
 			}
 			PopSwapId(id);
@@ -1152,6 +1208,11 @@ namespace p
 		bool IsEmpty() const
 		{
 			return Size() > 0;
+		}
+
+		bool IsCopyable() const override
+		{
+			return false;
 		}
 
 		void* AddDefault(Id id) override
@@ -1221,9 +1282,34 @@ namespace p
 		explicit PoolInstance(const PoolInstance& other);
 		PoolInstance& operator=(PoolInstance&& other) noexcept;
 		PoolInstance& operator=(const PoolInstance& other);
-		TypeId GetId() const;
-		IPool* GetPool() const;
-		bool operator<(const PoolInstance& other) const;
+		TypeId GetId() const
+		{
+			return componentId;
+		}
+		IPool* GetPool() const
+		{
+			return pool.Get();
+		}
+		bool operator<(const PoolInstance& other) const
+		{
+			return componentId.GetId() < other.componentId.GetId();
+		}
+	};
+
+	struct P_API SortLessPools
+	{
+		bool operator()(const PoolInstance& a, const PoolInstance& b) const
+		{
+			return a.GetId() < b.GetId();
+		}
+		bool operator()(TypeId a, const PoolInstance& b) const
+		{
+			return a < b.GetId();
+		}
+		bool operator()(const PoolInstance& a, TypeId b) const
+		{
+			return a.GetId() < b;
+		}
 	};
 #pragma endregion Pools
 
@@ -1484,7 +1570,7 @@ namespace p
 			{
 				if constexpr (HasAnyTypeStaticFlags<Component>(TF_ECS_ModifyOnGet))
 				{
-					Modify<Component, EModifyStore::Copy>(id, *pool);
+					Modify<Component, EModifyStore::Copy>(id, &pool);
 				}
 				return pool.Get(id);
 			}
@@ -1492,7 +1578,7 @@ namespace p
 			{
 				if constexpr (HasAnyTypeStaticFlags<Component>(TF_ECS_ModifyOnAdd))
 				{
-					Modify<Component, EModifyStore::Move>(id, *pool);
+					Modify<Component, EModifyStore::Move>(id, &pool);
 				}
 				return pool.Add(id);
 			}
@@ -2080,7 +2166,7 @@ namespace p
 	template<typename Component, typename Scope>
 	void ExcludeIdsWith(const Scope& scope, TArray<Id>& ids, Shrink shouldShrink = Shrink::No)
 	{
-		ExcludeIdsWith(&scope.template AssurePool<const Component>(), ids, shouldShrink);
+		ExcludeIdsWith(scope.template GetPool<const Component>(), ids, shouldShrink);
 	}
 	template<typename... Component, typename Scope>
 	void ExcludeIdsWith(const Scope& scope, TArray<Id>& ids, Shrink shouldShrink = Shrink::No)
@@ -2100,7 +2186,7 @@ namespace p
 	template<typename Component, typename Scope>
 	void ExcludeIdsWithStable(const Scope& scope, TArray<Id>& ids, Shrink shouldShrink = Shrink::No)
 	{
-		ExcludeIdsWithStable(&scope.template AssurePool<const Component>(), ids, shouldShrink);
+		ExcludeIdsWithStable(scope.template GetPool<const Component>(), ids, shouldShrink);
 	}
 	template<typename... Component, typename Scope>
 	void ExcludeIdsWithStable(const Scope& scope, TArray<Id>& ids, Shrink shouldShrink = Shrink::No)
@@ -2148,7 +2234,7 @@ namespace p
 	template<typename Component, typename Scope>
 	void ExcludeIdsWithout(const Scope& scope, TArray<Id>& ids, Shrink shouldShrink = Shrink::No)
 	{
-		ExcludeIdsWithout(&scope.template AssurePool<const Component>(), ids, shouldShrink);
+		ExcludeIdsWithout(scope.template GetPool<const Component>(), ids, shouldShrink);
 	}
 
 	template<typename... Component, typename Scope>
@@ -2170,7 +2256,7 @@ namespace p
 	void ExcludeIdsWithoutStable(
 	    const Scope& scope, TArray<Id>& ids, Shrink shouldShrink = Shrink::No)
 	{
-		ExcludeIdsWithoutStable(&scope.template AssurePool<const Component>(), ids, shouldShrink);
+		ExcludeIdsWithoutStable(scope.template GetPool<const Component>(), ids, shouldShrink);
 	}
 	template<typename... Component, typename Scope>
 	void ExcludeIdsWithoutStable(const Scope& scope, TArray<Id>& ids,
@@ -2242,13 +2328,13 @@ namespace p
 	template<typename Component, typename Scope>
 	void FindIdsWith(const Scope& scope, const TView<Id>& source, TArray<Id>& results)
 	{
-		FindIdsWith(&scope.template AssurePool<const Component>(), source, results);
+		FindIdsWith(scope.template GetPool<const Component>(), source, results);
 	}
 	template<typename... Component, typename Scope>
 	void FindIdsWith(const Scope& scope, const TView<Id>& source, TArray<Id>& results)
 	    requires(sizeof...(Component) > 1)
 	{
-		FindIdsWith({&scope.template AssurePool<const Component>()...}, source, results);
+		FindIdsWith({scope.template GetPool<const Component>()...}, source, results);
 	}
 
 	template<typename... Component, typename Scope>
@@ -2261,12 +2347,12 @@ namespace p
 
 	/** Find ids NOT containing a component from a list 'source' into 'results'. */
 	template<typename Component, typename Scope>
-	void FindIdsWithout(const Scope& scope, const TArray<Id>& source, TArray<Id>& results)
+	void FindIdsWithout(const Scope& scope, TView<const Id> source, TArray<Id>& results)
 	{
-		FindIdsWithout(&scope.template AssurePool<const Component>(), source, results);
+		FindIdsWithout(scope.template GetPool<const Component>(), source, results);
 	}
 	template<typename Component, typename Scope>
-	TArray<Id> FindIdsWithout(const Scope& scope, const TArray<Id>& source)
+	TArray<Id> FindIdsWithout(const Scope& scope, TView<const Id> source)
 	{
 		TArray<Id> results;
 		FindIdsWithout<Component>(scope, source, results);
@@ -2281,14 +2367,14 @@ namespace p
 	void ExtractIdsWith(const Scope& scope, TArray<Id>& source, TArray<Id>& results,
 	    Shrink shouldShrink = Shrink::No)
 	{
-		ExtractIdsWith(&scope.template AssurePool<const Component>(), source, results);
+		ExtractIdsWith(scope.template GetPool<const Component>(), source, results, shouldShrink);
 	}
 	template<typename Component, typename Scope>
 	TArray<Id> ExtractIdsWith(
 	    const Scope& scope, TArray<Id>& source, Shrink shouldShrink = Shrink::No)
 	{
 		TArray<Id> results;
-		ExtractIdsWith<Component>(scope, source, results);
+		ExtractIdsWith<Component>(scope, source, results, shouldShrink);
 		return Move(results);
 	}
 
@@ -2300,14 +2386,15 @@ namespace p
 	void ExtractIdsWithStable(const Scope& scope, TArray<Id>& source, TArray<Id>& results,
 	    Shrink shouldShrink = Shrink::No)
 	{
-		ExtractIdsWithStable(&scope.template AssurePool<const Component>(), source, results);
+		ExtractIdsWithStable(
+		    scope.template GetPool<const Component>(), source, results, shouldShrink);
 	}
 	template<typename Component, typename Scope>
 	TArray<Id> ExtractIdsWithStable(
 	    const Scope& scope, TArray<Id>& source, Shrink shouldShrink = Shrink::No)
 	{
 		TArray<Id> results;
-		ExtractIdsWithStable<Component>(scope, source, results);
+		ExtractIdsWithStable<Component>(scope, source, results, shouldShrink);
 		return Move(results);
 	}
 
@@ -2319,14 +2406,14 @@ namespace p
 	void ExtractIdsWithout(const Scope& scope, TArray<Id>& source, TArray<Id>& results,
 	    Shrink shouldShrink = Shrink::No)
 	{
-		ExtractIdsWithout(&scope.template AssurePool<const Component>(), source, results);
+		ExtractIdsWithout(scope.template GetPool<const Component>(), source, results, shouldShrink);
 	}
 	template<typename Component, typename Scope>
 	TArray<Id> ExtractIdsWithout(
 	    const Scope& scope, TArray<Id>& source, Shrink shouldShrink = Shrink::No)
 	{
 		TArray<Id> results;
-		ExtractIdsWithout<Component>(scope, source, results);
+		ExtractIdsWithout<Component>(scope, source, results, shouldShrink);
 		return Move(results);
 	}
 
@@ -2338,14 +2425,15 @@ namespace p
 	void ExtractIdsWithoutStable(const Scope& scope, TArray<Id>& source, TArray<Id>& results,
 	    Shrink shouldShrink = Shrink::No)
 	{
-		ExtractIdsWithoutStable(&scope.template AssurePool<const Component>(), source, results);
+		ExtractIdsWithoutStable(
+		    scope.template GetPool<const Component>(), source, results, shouldShrink);
 	}
 	template<typename Component, typename Scope>
 	TArray<Id> ExtractIdsWithoutStable(
 	    const Scope& scope, TArray<Id>& source, Shrink shouldShrink = Shrink::No)
 	{
 		TArray<Id> results;
-		ExtractIdsWithoutStable<Component>(scope, source, results);
+		ExtractIdsWithoutStable<Component>(scope, source, results, shouldShrink);
 		return Move(results);
 	}
 
@@ -2501,8 +2589,8 @@ namespace p
 	 * - All children of A and D (where A->B->C, D->E->F) are B, C, E and F.
 	 * - All children of A and B (where A->B->C->D) are B, C, D, C, D (duplicates are not
 	 * handled).
-	 * @param depth Number of levels to recurse. Negative (e.g. -1) or 0 recurses the
-	 * whole tree.
+	 * @param depth Number of levels to recurse. Negative (e.g. -1) recurses the whole tree;
+	 * 0 returns no children.
 	 */
 	P_API void GetAllIdChildren(TIdScopeRef<CParent> scope, TView<const Id> parentIds,
 	    TArray<Id>& outChildrenIds, i32 depth = -1);
@@ -2700,9 +2788,9 @@ namespace p
 	template<typename T>
 	inline TPool<Mut<T>>& IdContext::AssurePool() const
 	{
-		const TypeId componentId = RegisterTypeId<Mut<T>>();
+		constexpr TypeId componentId = GetTypeId<Mut<T>>();
 
-		i32 index = pools.LowerBound(PoolInstance{componentId, {}});
+		i32 index = pools.LowerBound(componentId, SortLessPools{});
 		if (index != NO_INDEX)
 		{
 			if (componentId != pools[index].GetId())
@@ -2722,7 +2810,7 @@ namespace p
 	template<typename T>
 	inline PoolInstance IdContext::CreatePoolInstance() const
 	{
-		constexpr TypeId componentId = GetTypeId<Mut<T>>();
+		const TypeId componentId = RegisterTypeId<Mut<T>>();
 
 		auto& self = const_cast<IdContext&>(*this);
 		PushCurrentArena(*componentArena.Get());
@@ -2817,8 +2905,6 @@ struct std::formatter<p::Id> : public std::formatter<p::u64>
 		{
 			return std::format_to(ctx.out(), "NoId");
 		}
-		const auto index   = id.GetIndex();
-		const auto version = id.GetVersion();
-		return std::vformat_to(ctx.out(), "{}:{}", std::make_format_args(index, version));
+		return std::format_to(ctx.out(), "{}:{}", id.GetIndex(), id.GetVersion());
 	}
 };

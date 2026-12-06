@@ -5,7 +5,7 @@
 
 namespace p
 {
-	BitArray::BitArray(i32 newSize) : size(newSize), bits(CalculateDataSize(newSize)) {}
+	BitArray::BitArray(i32 newSize) : size(newSize), bits(CalculateDataSize(newSize), 0ull) {}
 	BitArray::BitArray(i32 newSize, bool value)
 	    : size(newSize), bits(((size - 1) >> 6) + 1, value ? 0xffffffffffffffffull : 0ull)
 	{}
@@ -20,7 +20,7 @@ namespace p
 	}
 
 	BitArray::BitArray(Arena& arena, i32 newSize)
-	    : size(newSize), bits(arena, CalculateDataSize(newSize))
+	    : size(newSize), bits(arena, CalculateDataSize(newSize), 0ull)
 	{}
 	BitArray::BitArray(Arena& arena, i32 newSize, bool value)
 	    : size(newSize)
@@ -112,7 +112,7 @@ namespace p
 	void BitArray::Resize(i32 newSize, Shrink shouldShrink)
 	{
 		size = newSize;
-		bits.Resize(((newSize - 1) >> 6) + 1, shouldShrink);
+		bits.Resize(((newSize - 1) >> 6) + 1, 0ull, shouldShrink);
 	}
 
 	void BitArray::Resize(i32 newSize, bool value, Shrink shouldShrink)

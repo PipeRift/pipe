@@ -6,6 +6,60 @@
 
 using namespace p;
 
+
+namespace
+{
+	/** Next set bit strictly after `after`. */
+	i32 NextSetBit(const BitArray& bits, i32 after)
+	{
+		i32 found = NO_INDEX;
+		bits.ForEachTrue([&found, after](i32 index)
+		{
+			if (index > after && (found == NO_INDEX || index < found))
+			{
+				found = index;
+			}
+		});
+		return found;
+	}
+
+	/** Previous set bit strictly before `before`. */
+	i32 PrevSetBit(const BitArray& bits, i32 before)
+	{
+		i32 found = NO_INDEX;
+		bits.ForEachTrue([&found, before](i32 index)
+		{
+			if (index < before)
+			{
+				found = index;
+			}
+		});
+		return found;
+	}
+
+	i32 FirstSetBit(const BitArray& bits)
+	{
+		return NextSetBit(bits, NO_INDEX);
+	}
+
+	i32 LastSetBit(const BitArray& bits)
+	{
+		return PrevSetBit(bits, bits.Size());
+	}
+
+	i32 NextSetBitWrap(const BitArray& bits, i32 after)
+	{
+		const i32 next = NextSetBit(bits, after);
+		return next != NO_INDEX ? next : FirstSetBit(bits);
+	}
+
+	i32 PrevSetBitWrap(const BitArray& bits, i32 before)
+	{
+		const i32 prev = PrevSetBit(bits, before);
+		return prev != NO_INDEX ? prev : LastSetBit(bits);
+	}
+}    // namespace
+
 template<u32 Size>
 struct TypeOfSize
 {
@@ -973,13 +1027,13 @@ P_SPEC("Containers.BitArray", []()
 		Expect(data1.Size()).ToEqual(0);
 		Expect(data1.Capacity()).ToEqual(0);
 		Expect(data2.Size()).ToEqual(3);
-		Expect(data2.Capacity()).ToEqual(32);
+		Expect(data2.Capacity()).ToEqual(64);
 		Expect(data3.Size()).ToEqual(3);
-		Expect(data3.Capacity()).ToEqual(32);
+		Expect(data3.Capacity()).ToEqual(64);
 		Expect(data4.Size()).ToEqual(91);
-		Expect(data4.Capacity()).ToEqual(96);
+		Expect(data4.Capacity()).ToEqual(128);
 		Expect(data5.Size()).ToEqual(6);
-		Expect(data5.Capacity()).ToEqual(32);
+		Expect(data5.Capacity()).ToEqual(64);
 
 		Expect(data2[0]).ToEqual(false);
 		Expect(data2[2]).ToEqual(false);
@@ -1046,7 +1100,7 @@ P_SPEC("Containers.BitArray", []()
 		It("Can move", []()
 		{
 			BitArray source{false, true, false, true, false, true};
-			u32* sourceData = source.Data();
+			u64* sourceData = source.Data();
 			BitArray target = Move(source);
 			Expect(source.Size()).ToEqual(0);
 			Expect(source.Capacity()).ToEqual(0);
@@ -1120,29 +1174,30 @@ P_SPEC("Containers.BitArray", []()
 
 			// Only whole words are operated on. Bits past the smallest word count
 			// keep their value. Bits within a cleared word are cleared with it.
+			constexpr i32 wordBits = 64;
 			BitArray large{false};
-			large.Resize(40, true);
+			large.Resize(wordBits + 8, true);
 			large &= small;    // small has a single (zeroed) word
-			Expect(large.Size()).ToEqual(40);
+			Expect(large.Size()).ToEqual(wordBits + 8);
 			Expect(large.IsTrue(0)).ToBeFalse();
-			Expect(large.IsTrue(31)).ToBeFalse();    // Same word as bit 0
-			Expect(large.IsTrue(32)).ToBeTrue();     // Next word, unaffected
-			Expect(large.IsTrue(39)).ToBeTrue();
+			Expect(large.IsTrue(wordBits - 1)).ToBeFalse();    // Same word as bit 0
+			Expect(large.IsTrue(wordBits)).ToBeTrue();         // Next word, unaffected
+			Expect(large.IsTrue(wordBits + 7)).ToBeTrue();
 		});
 
 		It("Finds the next and previous set bit", []()
 		{
 			const BitArray bits{false, true, false, false, true};
 
-			Expect(bits.FindNextTrue(0)).ToEqual(1);
-			Expect(bits.FindNextTrue(1)).ToEqual(4);
-			Expect(bits.FindNextTrue(4)).ToEqual(NO_INDEX);
-			Expect(bits.FindNextTrue(NO_INDEX)).ToEqual(1);
+			Expect(NextSetBit(bits, 0)).ToEqual(1);
+			Expect(NextSetBit(bits, 1)).ToEqual(4);
+			Expect(NextSetBit(bits, 4)).ToEqual(NO_INDEX);
+			Expect(NextSetBit(bits, NO_INDEX)).ToEqual(1);
 
-			Expect(bits.FindPrevTrue(5)).ToEqual(4);
-			Expect(bits.FindPrevTrue(4)).ToEqual(1);
-			Expect(bits.FindPrevTrue(1)).ToEqual(NO_INDEX);
-			Expect(bits.FindPrevTrue(0)).ToEqual(NO_INDEX);
+			Expect(PrevSetBit(bits, 5)).ToEqual(4);
+			Expect(PrevSetBit(bits, 4)).ToEqual(1);
+			Expect(PrevSetBit(bits, 1)).ToEqual(NO_INDEX);
+			Expect(PrevSetBit(bits, 0)).ToEqual(NO_INDEX);
 		});
 
 		It("Finds set bits across words", []()
@@ -1151,24 +1206,79 @@ P_SPEC("Containers.BitArray", []()
 			bits.Resize(40, false);
 			bits.SetTrue(33);
 
-			Expect(bits.FindNextTrue(31)).ToEqual(33);
-			Expect(bits.FindPrevTrue(40)).ToEqual(33);
-			Expect(bits.FindNextTrue(33)).ToEqual(NO_INDEX);
-			Expect(bits.FindPrevTrue(33)).ToEqual(NO_INDEX);
+			Expect(NextSetBit(bits, 31)).ToEqual(33);
+			Expect(PrevSetBit(bits, 40)).ToEqual(33);
+			Expect(NextSetBit(bits, 33)).ToEqual(NO_INDEX);
+			Expect(PrevSetBit(bits, 33)).ToEqual(NO_INDEX);
+		});
+
+		It("Iterates set and clear bits", []()
+		{
+			const BitArray bits{false, true, false, false, true};
+
+			TArray<i32> setBits;
+			bits.ForEachTrue([&setBits](i32 index)
+			{
+				setBits.Add(index);
+			});
+			Expect(setBits).ToEqual(TArray<i32>{1, 4});
+
+			TArray<i32> clearBits;
+			bits.ForEachFalse([&clearBits](i32 index)
+			{
+				clearBits.Add(index);
+			});
+			Expect(clearBits).ToEqual(TArray<i32>{0, 2, 3});
+
+			TArray<i32> setBitsReverse;
+			bits.ForEachTrueReverse([&setBitsReverse](i32 index)
+			{
+				setBitsReverse.Add(index);
+			});
+			Expect(setBitsReverse).ToEqual(TArray<i32>{4, 1});
+
+			TArray<i32> clearBitsReverse;
+			bits.ForEachFalseReverse([&clearBitsReverse](i32 index)
+			{
+				clearBitsReverse.Add(index);
+			});
+			Expect(clearBitsReverse).ToEqual(TArray<i32>{3, 2, 0});
+
+			TArray<i32> allIndices;
+			bits.ForEach([&allIndices](i32 index, bool value)
+			{
+				Expect(value).ToEqual(index == 1 || index == 4);
+				allIndices.Add(index);
+			});
+			Expect(allIndices).ToEqual(TArray<i32>{0, 1, 2, 3, 4});
+		});
+
+		It("Zeroes bits added by resize", []()
+		{
+			BitArray bits{true};
+			bits.Resize(70);
+
+			Expect(bits.Size()).ToEqual(70);
+			Expect(bits.CountSetBits()).ToEqual(1);
+			Expect(bits.IsTrue(0)).ToBeTrue();
+			Expect(bits.IsTrue(1)).ToBeFalse();
+			Expect(bits.IsTrue(63)).ToBeFalse();
+			Expect(bits.IsTrue(64)).ToBeFalse();
+			Expect(bits.IsTrue(69)).ToBeFalse();
 		});
 
 		It("Wraps when searching next and previous set bits", []()
 		{
 			const BitArray bits{true, false, false, true, false};
 
-			Expect(bits.FindNextTrueWrap(0)).ToEqual(3);
-			Expect(bits.FindNextTrueWrap(3)).ToEqual(0);
-			Expect(bits.FindPrevTrueWrap(0)).ToEqual(3);
-			Expect(bits.FindPrevTrueWrap(3)).ToEqual(0);
+			Expect(NextSetBitWrap(bits, 0)).ToEqual(3);
+			Expect(NextSetBitWrap(bits, 3)).ToEqual(0);
+			Expect(PrevSetBitWrap(bits, 0)).ToEqual(3);
+			Expect(PrevSetBitWrap(bits, 3)).ToEqual(0);
 
 			const BitArray empty;
-			Expect(empty.FindNextTrueWrap(0)).ToEqual(NO_INDEX);
-			Expect(empty.FindPrevTrueWrap(0)).ToEqual(NO_INDEX);
+			Expect(NextSetBitWrap(empty, 0)).ToEqual(NO_INDEX);
+			Expect(PrevSetBitWrap(empty, 0)).ToEqual(NO_INDEX);
 		});
 	});
 });

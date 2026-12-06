@@ -19,471 +19,548 @@ namespace
 }    // namespace
 
 
-P_SPEC("ECS", []()
+P_SPEC("ECS.Hierarchy", []()
 {
-	Describe("Hierarchy", []()
+	BeforeEach([]()
 	{
-		BeforeEach([]()
+		ctx        = {};
+		root       = AddId(ctx);
+		child1     = AddId(ctx);
+		child2     = AddId(ctx);
+		child3     = AddId(ctx);
+		grandchild = AddId(ctx);
+	});
+
+	It("CanAttachChild", []()
+	{
+		AttachId({ctx}, root, child1);
+
+		Expect(ctx.Has<CParent>(root)).ToBeTrue();
+		Expect(ctx.Has<CChild>(child1)).ToBeTrue();
+		Expect(ctx.Get<CParent>(root).children.Size()).ToEqual(1);
+		Expect(ctx.Get<CParent>(root).children[0]).ToEqual(child1);
+		Expect(ctx.Get<CChild>(child1).parent).ToEqual(root);
+	});
+
+	It("CanAttachManyChildren", []()
+	{
+		AttachId({ctx}, root, {child1, child2, child3});
+
+		Expect(ctx.Has<CParent>(root)).ToBeTrue();
+		Expect(ctx.Get<CParent>(root).children.Size()).ToEqual(3);
+		Expect(ctx.Get<CParent>(root).children[0]).ToEqual(child1);
+		Expect(ctx.Get<CParent>(root).children[1]).ToEqual(child2);
+		Expect(ctx.Get<CParent>(root).children[2]).ToEqual(child3);
+		Expect(ctx.Get<CChild>(child1).parent).ToEqual(root);
+		Expect(ctx.Get<CChild>(child2).parent).ToEqual(root);
+		Expect(ctx.Get<CChild>(child3).parent).ToEqual(root);
+	});
+
+	It("AttachTwiceDoesNotDuplicate", []()
+	{
+		AttachId({ctx}, root, child1);
+		AttachId({ctx}, root, child1);
+
+		Expect(ctx.Get<CParent>(root).children.Size()).ToEqual(1);
+		Expect(ctx.Get<CParent>(root).children[0]).ToEqual(child1);
+	});
+
+	It("CanInsertAfterSibling", []()
+	{
+		AttachId({ctx}, root, {child1, child3});
+		AttachIdAfter({ctx}, root, child2, child1);
+
+		Expect(ctx.Get<CParent>(root).children.Size()).ToEqual(3);
+		Expect(ctx.Get<CParent>(root).children.FindIndex(child2)).ToEqual(1);
+		Expect(ctx.Get<CChild>(child2).parent).ToEqual(root);
+	});
+
+	It("AppendsWhenSiblingIsMissing", []()
+	{
+		AttachId({ctx}, root, {child1, child2});
+		// prevChild is not part of the parent list: append instead of inserting at 0.
+		AttachIdAfter({ctx}, root, child3, grandchild);
+
+		Expect(ctx.Get<CParent>(root).children.Size()).ToEqual(3);
+		Expect(ctx.Get<CParent>(root).children[0]).ToEqual(child1);
+		Expect(ctx.Get<CParent>(root).children[2]).ToEqual(child3);
+	});
+
+	It("CanTransferChildren", []()
+	{
+		const Id newRoot = AddId(ctx);
+		AttachId({ctx}, root, {child1, child2});
+
+		TransferIdChildren({ctx}, {child1, child2}, newRoot);
+
+		Expect(ctx.Get<CParent>(root).children.IsEmpty()).ToBeTrue();
+		Expect(ctx.Has<CParent>(newRoot)).ToBeTrue();
+		Expect(ctx.Get<CParent>(newRoot).children.Size()).ToEqual(2);
+		Expect(ctx.Get<CChild>(child1).parent).ToEqual(newRoot);
+		Expect(ctx.Get<CChild>(child2).parent).ToEqual(newRoot);
+	});
+
+	It("CanDetachKeepingComponents", []()
+	{
+		AttachId({ctx}, root, {child1, child2});
+
+		DetachIdParent({ctx}, child1, true);
+
+		Expect(ctx.Has<CChild>(child1)).ToBeTrue();
+		Expect(ctx.Get<CChild>(child1).parent).ToEqual(NoId);
+		Expect(ctx.Get<CParent>(root).children.Size()).ToEqual(1);
+		Expect(ctx.Get<CParent>(root).children.Contains(child1)).ToBeFalse();
+	});
+
+	It("CanDetachRemovingComponents", []()
+	{
+		AttachId({ctx}, root, {child1, child2});
+
+		DetachIdParent({ctx}, child1, false);
+
+		Expect(ctx.Has<CChild>(child1)).ToBeFalse();
+		Expect(ctx.Get<CParent>(root).children.Contains(child1)).ToBeFalse();
+	});
+
+	It("RemovesEmptyParentWhenDetachingAll", []()
+	{
+		AttachId({ctx}, root, {child1, child2});
+
+		DetachIdParent({ctx}, {child1, child2}, false);
+
+		Expect(ctx.Has<CChild>(child1)).ToBeFalse();
+		Expect(ctx.Has<CChild>(child2)).ToBeFalse();
+		Expect(ctx.Has<CParent>(root)).ToBeFalse();
+	});
+
+	It("DetachingUnknownChildIsNoOp", []()
+	{
+		AttachId({ctx}, root, child1);
+
+		DetachIdParent({ctx}, child2, true);
+
+		Expect(ctx.Get<CParent>(root).children.Size()).ToEqual(1);
+		Expect(ctx.Has<CChild>(child2)).ToBeFalse();
+	});
+
+	It("CanDetachAllKeepingComponents", []()
+	{
+		AttachId({ctx}, root, {child1, child2});
+
+		DetachIdChildren({ctx}, root, true);
+
+		Expect(ctx.Has<CChild>(child1)).ToBeTrue();
+		Expect(ctx.Has<CChild>(child2)).ToBeTrue();
+		Expect(ctx.Get<CChild>(child1).parent).ToEqual(NoId);
+		Expect(ctx.Get<CChild>(child2).parent).ToEqual(NoId);
+		Expect(ctx.Get<CParent>(root).children.IsEmpty()).ToBeTrue();
+	});
+
+	It("CanDetachAllRemovingComponents", []()
+	{
+		AttachId({ctx}, root, {child1, child2});
+
+		DetachIdChildren({ctx}, root, false);
+
+		Expect(ctx.Has<CChild>(child1)).ToBeFalse();
+		Expect(ctx.Has<CChild>(child2)).ToBeFalse();
+		Expect(ctx.Has<CParent>(root)).ToBeFalse();
+	});
+
+	It("DetachingChildrenOfMissingParentIsNoOp", []()
+	{
+		DetachIdChildren({ctx}, child1, false);
+
+		Expect(ctx.Has<CParent>(child1)).ToBeFalse();
+		Expect(ctx.Has<CChild>(child2)).ToBeFalse();
+	});
+
+	It("CanGetChildren", []()
+	{
+		AttachId({ctx}, root, {child1, child2});
+		AttachId({ctx}, child1, grandchild);
+
+		const auto* children = GetIdChildren({ctx}, root);
+		Expect(children).ToNotEqual(nullptr);
+		Expect(children->Size()).ToEqual(2);
+		Expect(children->Contains(child1)).ToBeTrue();
+		Expect(children->Contains(child2)).ToBeTrue();
+	});
+
+	It("CanGetChildrenOfManyParents", []()
+	{
+		AttachId({ctx}, root, {child1, child2});
+		AttachId({ctx}, child1, grandchild);
+
+		TArray<Id> children;
+		GetIdChildren({ctx}, {root, child1}, children);
+
+		Expect(children.Size()).ToEqual(3);
+		Expect(children.Contains(grandchild)).ToBeTrue();
+	});
+
+	It("GetChildrenReturnsNullWithoutParent", []()
+	{
+		AttachId({ctx}, root, {child1, child2});
+
+		Expect(GetIdChildren({ctx}, child2)).ToEqual(nullptr);
+	});
+
+	It("CanGetAllDescendants", []()
+	{
+		AttachId({ctx}, root, child1);
+		AttachId({ctx}, child1, grandchild);
+
+		TArray<Id> children;
+		GetAllIdChildren({ctx}, root, children);
+
+		Expect(children.Size()).ToEqual(2);
+		Expect(children.Contains(child1)).ToBeTrue();
+		Expect(children.Contains(grandchild)).ToBeTrue();
+	});
+
+	It("RespectsDepthLimit", []()
+	{
+		AttachId({ctx}, root, child1);
+		AttachId({ctx}, child1, grandchild);
+
+		TArray<Id> immediate;
+		GetAllIdChildren({ctx}, root, immediate, 1);
+		Expect(immediate.Size()).ToEqual(1);
+		Expect(immediate.Contains(child1)).ToBeTrue();
+		Expect(immediate.Contains(grandchild)).ToBeFalse();
+
+		TArray<Id> none;
+		GetAllIdChildren({ctx}, root, none, 0);
+		Expect(none.IsEmpty()).ToBeTrue();
+	});
+
+	It("CanGetEmptyDescendants", []()
+	{
+		TArray<Id> children;
+		GetAllIdChildren({ctx}, TView<const Id>{}, children);
+		Expect(children.IsEmpty()).ToBeTrue();
+
+		GetAllIdChildren({ctx}, child2, children);
+		Expect(children.IsEmpty()).ToBeTrue();
+	});
+
+	It("CanGetDescendantsByDepth", []()
+	{
+		const Id level1 = child1;
+		const Id level2 = grandchild;
+		const Id level3 = AddId(ctx);
+		AttachId({ctx}, root, level1);
+		AttachId({ctx}, level1, level2);
+		AttachId({ctx}, level2, level3);
+
+		TArray<Id> depth2;
+		GetAllIdChildren({ctx}, root, depth2, 2);
+		Expect(depth2.Size()).ToEqual(2);
+		Expect(depth2.Contains(level1)).ToBeTrue();
+		Expect(depth2.Contains(level2)).ToBeTrue();
+
+		TArray<Id> depth3;
+		GetAllIdChildren({ctx}, root, depth3, 3);
+		Expect(depth3.Size()).ToEqual(3);
+		Expect(depth3.Contains(level3)).ToBeTrue();
+
+		TArray<Id> whole;
+		GetAllIdChildren({ctx}, root, whole, -1);
+		Expect(whole.Size()).ToEqual(3);
+	});
+
+	It("CanGetDescendantsOfWideTree", []()
+	{
+		TArray<Id> children;
+		TArray<Id> grandchildren;
+		for (i32 i = 0; i < 8; ++i)
 		{
-			ctx        = {};
-			root       = AddId(ctx);
-			child1     = AddId(ctx);
-			child2     = AddId(ctx);
-			child3     = AddId(ctx);
-			grandchild = AddId(ctx);
-		});
+			const Id child = AddId(ctx);
+			children.Add(child);
 
-		Describe("AttachId", []()
+			TArray<Id> own;
+			for (i32 j = 0; j < 8; ++j)
+			{
+				own.Add(AddId(ctx));
+			}
+			grandchildren.Append(own);
+			AttachId({ctx}, child, own);
+		}
+		AttachId({ctx}, root, children);
+
+		TArray<Id> all;
+		GetAllIdChildren({ctx}, root, all, -1);
+		Expect(all.Size()).ToEqual(72);
+		for (Id child : children)
 		{
-			It("Creates bidirectional parent-child link for single child", []()
-			{
-				AttachId({ctx}, root, child1);
-
-				Expect(ctx.Has<CParent>(root)).ToBeTrue();
-				Expect(ctx.Has<CChild>(child1)).ToBeTrue();
-				Expect(ctx.Get<CParent>(root).children.Size()).ToEqual(1);
-				Expect(ctx.Get<CParent>(root).children[0]).ToEqual(child1);
-				Expect(ctx.Get<CChild>(child1).parent).ToEqual(root);
-			});
-
-			It("Appends multiple children to same parent", []()
-			{
-				AttachId({ctx}, root, {child1, child2, child3});
-
-				Expect(ctx.Has<CParent>(root)).ToBeTrue();
-				Expect(ctx.Has<CChild>(child1)).ToBeTrue();
-				Expect(ctx.Has<CChild>(child2)).ToBeTrue();
-				Expect(ctx.Has<CChild>(child3)).ToBeTrue();
-				Expect(ctx.Get<CParent>(root).children.Size()).ToEqual(3);
-				Expect(ctx.Get<CParent>(root).children[0]).ToEqual(child1);
-				Expect(ctx.Get<CParent>(root).children[1]).ToEqual(child2);
-				Expect(ctx.Get<CParent>(root).children[2]).ToEqual(child3);
-				Expect(ctx.Get<CChild>(child1).parent).ToEqual(root);
-				Expect(ctx.Get<CChild>(child2).parent).ToEqual(root);
-				Expect(ctx.Get<CChild>(child3).parent).ToEqual(root);
-			});
-		});
-
-		Describe("AttachIdAfter", []()
+			Expect(all.Contains(child)).ToBeTrue();
+		}
+		for (Id grandchildId : grandchildren)
 		{
-			It("Inserts child after specified sibling preserving order", []()
-			{
-				AttachId({ctx}, root, {child1, child3});
-				AttachIdAfter({ctx}, root, child2, child1);
+			Expect(all.Contains(grandchildId)).ToBeTrue();
+		}
 
-				Expect(ctx.Get<CParent>(root).children.Size()).ToEqual(3);
-				Expect(ctx.Get<CParent>(root).children.FindIndex(child2)).ToEqual(1);
-			});
-		});
-
-		Describe("TransferIdChildren", []()
+		TArray<Id> direct;
+		GetAllIdChildren({ctx}, root, direct, 1);
+		Expect(direct.Size()).ToEqual(8);
+		for (Id id : direct)
 		{
-			It("Moves children from old parent to new parent", []()
-			{
-				Id newRoot = AddId(ctx);
-				AttachId({ctx}, root, {child1, child2});
-				TransferIdChildren({ctx}, {child1, child2}, newRoot);
+			Expect(children.Contains(id)).ToBeTrue();
+		}
+	});
 
-				Expect(ctx.Get<CParent>(root).children.IsEmpty()).ToBeTrue();
-				Expect(ctx.Has<CParent>(newRoot)).ToBeTrue();
-				Expect(ctx.Get<CParent>(newRoot).children.Size()).ToEqual(2);
-				Expect(ctx.Get<CChild>(child1).parent).ToEqual(newRoot);
-				Expect(ctx.Get<CChild>(child2).parent).ToEqual(newRoot);
-			});
-		});
+	It("CanGetParent", []()
+	{
+		AttachId({ctx}, root, child1);
+		AttachId({ctx}, child1, grandchild);
 
-		Describe("DetachIdParent", []()
+		Expect(GetIdParent({ctx}, child1)).ToEqual(root);
+		Expect(GetIdParent({ctx}, grandchild)).ToEqual(child1);
+	});
+
+	It("CanGetUniqueParents", []()
+	{
+		AttachId({ctx}, root, {child1, child2});
+
+		TArray<Id> parents;
+		GetIdParent({ctx}, {child1, child2}, parents);
+		Expect(parents.Size()).ToEqual(1);
+		Expect(parents[0]).ToEqual(root);
+	});
+
+	It("GetParentReturnsNoIdForRoots", []()
+	{
+		AttachId({ctx}, root, child1);
+
+		Expect(GetIdParent({ctx}, root)).ToEqual(NoId);
+		Expect(GetIdParent({ctx}, NoId)).ToEqual(NoId);
+
+		TArray<Id> parents;
+		GetIdParent({ctx}, {root, child2}, parents);
+		Expect(parents.IsEmpty()).ToBeTrue();
+	});
+
+	It("CanGetAncestry", []()
+	{
+		AttachId({ctx}, root, child1);
+		AttachId({ctx}, child1, grandchild);
+
+		TArray<Id> parents;
+		GetAllIdParents({ctx}, grandchild, parents);
+		Expect(parents.Size()).ToEqual(2);
+		Expect(parents[0]).ToEqual(child1);
+		Expect(parents[1]).ToEqual(root);
+	});
+
+	It("GetAncestryOfRootIsEmpty", []()
+	{
+		AttachId({ctx}, root, child1);
+
+		TArray<Id> parents;
+		GetAllIdParents({ctx}, {root, child2}, parents);
+		Expect(parents.IsEmpty()).ToBeTrue();
+	});
+
+	It("CanFindAncestor", []()
+	{
+		AttachId({ctx}, root, child1);
+		AttachId({ctx}, child1, grandchild);
+
+		Expect(FindIdParent({ctx}, grandchild, [&](Id id)
 		{
-			BeforeEach([]()
-			{
-				AttachId({ctx}, root, {child1, child2});
-			});
+			return id == root;
+		})).ToEqual(root);
 
-			It("Retains CChild component when keepComponents is true", []()
-			{
-				DetachIdParent({ctx}, child1, true);
-
-				Expect(ctx.Has<CChild>(child1)).ToBeTrue();
-				Expect(ctx.Get<CChild>(child1).parent).ToEqual(NoId);
-				Expect(ctx.Get<CParent>(root).children.Size()).ToEqual(1);
-			});
-
-			It("Removes CChild from detached child and removes from parent list", []()
-			{
-				DetachIdParent({ctx}, child1, false);
-
-				Expect(ctx.Has<CChild>(child1)).ToBeFalse();
-				Expect(ctx.Get<CParent>(root).children.Contains(child1)).ToBeFalse();
-			});
-
-			It("Removes empty CParent when all children are detached", []()
-			{
-				DetachIdParent({ctx}, {child1, child2}, false);
-
-				Expect(ctx.Has<CChild>(child1)).ToBeFalse();
-				Expect(ctx.Has<CChild>(child2)).ToBeFalse();
-				Expect(ctx.Has<CParent>(root)).ToBeFalse();
-			});
-		});
-
-		Describe("DetachIdChildren", []()
+		Expect(FindIdParent({ctx}, grandchild, [&](Id id)
 		{
-			BeforeEach([]()
-			{
-				AttachId({ctx}, root, {child1, child2});
-			});
+			return id == child1;
+		})).ToEqual(child1);
+	});
 
-			It("Severes all children but retains CChild when keepComponents is true", []()
-			{
-				DetachIdChildren({ctx}, root, true);
+	It("FindAncestorReturnsNoIdWhenMissing", []()
+	{
+		AttachId({ctx}, root, child1);
 
-				Expect(ctx.Has<CChild>(child1)).ToBeTrue();
-				Expect(ctx.Has<CChild>(child2)).ToBeTrue();
-				Expect(ctx.Get<CChild>(child1).parent).ToEqual(NoId);
-				Expect(ctx.Get<CChild>(child2).parent).ToEqual(NoId);
-				Expect(ctx.Get<CParent>(root).children.IsEmpty()).ToBeTrue();
-			});
-
-			It("Removes CChild and CParent when keepComponents is false", []()
-			{
-				DetachIdChildren({ctx}, root, false);
-
-				Expect(ctx.Has<CChild>(child1)).ToBeFalse();
-				Expect(ctx.Has<CChild>(child2)).ToBeFalse();
-				Expect(ctx.Has<CParent>(root)).ToBeFalse();
-			});
-		});
-
-		Describe("GetIdChildren", []()
+		Expect(IsNone(FindIdParent({ctx}, child1, [](Id)
 		{
-			BeforeEach([]()
-			{
-				AttachId({ctx}, root, {child1, child2});
-				AttachId({ctx}, child1, grandchild);
-			});
+			return false;
+		}))).ToBeTrue();
 
-			It("Returns child list for parent entities", []()
-			{
-				const auto* children = GetIdChildren({ctx}, root);
-				Expect(children).ToNotEqual(nullptr);
-				Expect(children->Size()).ToEqual(2);
-				Expect(children->Contains(child1)).ToBeTrue();
-				Expect(children->Contains(child2)).ToBeTrue();
-			});
-
-			It("Combines children from multiple parents into one list", []()
-			{
-				TArray<Id> outChildren;
-				GetIdChildren({ctx}, {root, child1}, outChildren);
-				Expect(outChildren.Size()).ToEqual(3);
-				Expect(outChildren.Contains(grandchild)).ToBeTrue();
-			});
-
-			It("Returns null for entities without CParent component", []()
-			{
-				Expect(GetIdChildren({ctx}, child2)).ToEqual(nullptr);
-			});
-		});
-
-		Describe("GetAllIdChildren", []()
+		Expect(IsNone(FindIdParent({ctx}, child2, [&](Id id)
 		{
-			BeforeEach([]()
-			{
-				AttachId({ctx}, root, child1);
-				AttachId({ctx}, child1, grandchild);
-			});
+			return id == root;
+		}))).ToBeTrue();
+	});
 
-			It("Recurses full tree depth to collect all descendents", []()
-			{
-				TArray<Id> outChildren;
-				GetAllIdChildren({ctx}, root, outChildren, 10);
-				Expect(outChildren.Size()).ToEqual(2);
-				Expect(outChildren.Contains(grandchild)).ToBeTrue();
-			});
+	It("FindAncestorsReturnsNearestMatch", []()
+	{
+		AttachId({ctx}, root, child1);
+		AttachId({ctx}, child1, grandchild);
 
-			It("Respects depth limit to return only immediate children", []()
-			{
-				TArray<Id> outChildren;
-				GetAllIdChildren({ctx}, root, outChildren, 1);
-				Expect(outChildren.Size()).ToEqual(1);
-				Expect(outChildren.Contains(grandchild)).ToBeFalse();
-			});
-		});
-
-		Describe("GetIdParent", []()
+		TArray<Id> parents;
+		FindIdParents({ctx}, grandchild, parents, [&](Id id)
 		{
-			BeforeEach([]()
-			{
-				AttachId({ctx}, root, child1);
-				AttachId({ctx}, child1, grandchild);
-			});
-
-			It("Returns parent Id for child entities", []()
-			{
-				Expect(GetIdParent({ctx}, child1)).ToEqual(root);
-				Expect(GetIdParent({ctx}, grandchild)).ToEqual(child1);
-			});
-
-			It("Returns unique parents for multiple children", []()
-			{
-				TArray<Id> outParents;
-				GetIdParent({ctx}, {child1, grandchild}, outParents);
-				Expect(outParents.Size()).ToEqual(2);
-				Expect(outParents.Contains(root)).ToBeTrue();
-				Expect(outParents.Contains(child1)).ToBeTrue();
-			});
-
-			It("Returns NoId for root entities without parent", []()
-			{
-				Expect(GetIdParent({ctx}, root)).ToEqual(NoId);
-			});
-
-			It("Returns NoId for entities without CChild component", []()
-			{
-				Expect(GetIdParent({ctx}, child2)).ToEqual(NoId);
-			});
+			return id == root || id == child1;
 		});
+		Expect(parents.Size()).ToEqual(1);
+		Expect(parents[0]).ToEqual(child1);
 
-		Describe("GetAllIdParents", []()
+		FindIdParents({ctx}, grandchild, parents, [&](Id id)
 		{
-			BeforeEach([]()
-			{
-				AttachId({ctx}, root, child1);
-				AttachId({ctx}, child1, grandchild);
-			});
-
-			It("Traverses full ancestry chain from leaf to root", []()
-			{
-				TArray<Id> outParents;
-				GetAllIdParents({ctx}, grandchild, outParents);
-				Expect(outParents.Size()).ToEqual(2);
-				Expect(outParents[0]).ToEqual(child1);
-				Expect(outParents[1]).ToEqual(root);
-			});
-
-			It("Returns empty when entity has no CChild component", []()
-			{
-				TArray<Id> outParents;
-				GetAllIdParents({ctx}, child2, outParents);
-				Expect(outParents.IsEmpty()).ToBeTrue();
-			});
+			return id == root;
 		});
+		Expect(parents.Size()).ToEqual(1);
+		Expect(parents[0]).ToEqual(root);
+	});
 
-		Describe("FindIdParent", []()
+	It("FindAncestorsWithNoMatchIsEmpty", []()
+	{
+		AttachId({ctx}, root, child1);
+
+		TArray<Id> parents;
+		FindIdParents({ctx}, child1, parents, [](Id)
 		{
-			BeforeEach([]()
-			{
-				AttachId({ctx}, root, child1);
-				AttachId({ctx}, child1, grandchild);
-			});
-
-			It("Finds ancestor two levels up matching predicate", []()
-			{
-				Expect(FindIdParent({ctx}, grandchild, [&](Id id)
-				{
-					return id == root;
-				})).ToEqual(root);
-			});
-
-			It("Finds immediate parent matching predicate", []()
-			{
-				Expect(FindIdParent({ctx}, grandchild, [&](Id id)
-				{
-					return id == child1;
-				})).ToEqual(child1);
-			});
-
-			It("Returns NoId when no ancestor matches predicate", []()
-			{
-				Expect(IsNone(FindIdParent({ctx}, grandchild, [](Id)
-				{
-					return false;
-				}))).ToBeTrue();
-			});
+			return false;
 		});
+		Expect(parents.IsEmpty()).ToBeTrue();
 
-		Describe("FindIdParents", []()
+		FindIdParents({ctx}, child2, parents, [](Id)
 		{
-			It("Finds nearest matching ancestor for deep entity", []()
-			{
-				Id intermediate = AddId(ctx);
-				AttachId({ctx}, root, child1);
-				AttachId({ctx}, child1, intermediate);
-				AttachId({ctx}, intermediate, grandchild);
-
-				TArray<Id> outParents;
-				FindIdParents({ctx}, grandchild, outParents, [&](Id id)
-				{
-					return id == intermediate;
-				});
-				Expect(outParents.Size()).ToEqual(1);
-				Expect(outParents.Contains(intermediate)).ToBeTrue();
-			});
-
-			It("Returns empty when no ancestor matches predicate", []()
-			{
-				TArray<Id> outParents;
-				FindIdParents({ctx}, child1, outParents, [](Id)
-				{
-					return false;
-				});
-				Expect(outParents.IsEmpty()).ToBeTrue();
-			});
+			return true;
 		});
+		Expect(parents.IsEmpty()).ToBeTrue();
+	});
 
-		Describe("GetIdRoots", []()
-		{
-			It("Returns empty when no hierarchy exists", []()
-			{
-				TArray<Id> roots;
-				GetIdRoots({ctx}, roots);
-				Expect(roots.IsEmpty()).ToBeTrue();
-			});
+	It("GetRootsWithoutHierarchyIsEmpty", []()
+	{
+		TArray<Id> roots;
+		GetIdRoots({ctx}, roots);
+		Expect(roots.IsEmpty()).ToBeTrue();
+	});
 
-			It("Finds root of single-parent hierarchy", []()
-			{
-				AttachId({ctx}, root, {child1, child2});
+	It("CanGetRoots", []()
+	{
+		AttachId({ctx}, root, {child1, child2});
 
-				TArray<Id> roots;
-				GetIdRoots({ctx}, roots);
-				Expect(roots.Size()).ToEqual(1);
-				Expect(roots.Contains(root)).ToBeTrue();
-			});
+		TArray<Id> roots;
+		GetIdRoots({ctx}, roots);
+		Expect(roots.Size()).ToEqual(1);
+		Expect(roots[0]).ToEqual(root);
+	});
 
-			It("Returns multiple roots from independent trees", []()
-			{
-				Id root2 = AddId(ctx);
-				AttachId({ctx}, root, {child1, child2});
-				AttachId({ctx}, root2, child3);
+	It("CanGetMultipleRoots", []()
+	{
+		const Id root2 = AddId(ctx);
+		AttachId({ctx}, root, {child1, child2});
+		AttachId({ctx}, root2, child3);
 
-				TArray<Id> roots;
-				GetIdRoots({ctx}, roots);
-				Expect(roots.Size()).ToEqual(2);
-				Expect(roots.Contains(root)).ToBeTrue();
-				Expect(roots.Contains(root2)).ToBeTrue();
-			});
+		TArray<Id> roots;
+		GetIdRoots({ctx}, roots);
+		Expect(roots.Size()).ToEqual(2);
+		Expect(roots.Contains(root)).ToBeTrue();
+		Expect(roots.Contains(root2)).ToBeTrue();
+	});
 
-			It("Excludes entities that are both parent and child of someone", []()
-			{
-				AttachId({ctx}, root, child1);
-				AttachId({ctx}, child1, grandchild);
+	It("RootsExcludeEntitiesWithParents", []()
+	{
+		AttachId({ctx}, root, child1);
+		AttachId({ctx}, child1, grandchild);
 
-				TArray<Id> roots;
-				GetIdRoots({ctx}, roots);
-				Expect(roots.Size()).ToEqual(1);
-				Expect(roots.Contains(root)).ToBeTrue();
-				Expect(roots.Contains(child1)).ToBeFalse();
-			});
-		});
+		TArray<Id> roots;
+		GetIdRoots({ctx}, roots);
+		Expect(roots.Size()).ToEqual(1);
+		Expect(roots.Contains(root)).ToBeTrue();
+		Expect(roots.Contains(child1)).ToBeFalse();
+		Expect(roots.Contains(grandchild)).ToBeFalse();
+	});
 
-		Describe("GetIdParentRoots", []()
-		{
-			BeforeEach([]()
-			{
-				AttachId({ctx}, root, child1);
-				AttachId({ctx}, child1, grandchild);
-			});
+	It("CanGetRootFromLeaf", []()
+	{
+		AttachId({ctx}, root, child1);
+		AttachId({ctx}, child1, grandchild);
 
-			It("Walks child chain up to root ancestor", []()
-			{
-				TArray<Id> roots;
-				GetIdParentRoots({ctx}, grandchild, roots, false);
-				Expect(roots.Size()).ToEqual(1);
-				Expect(roots.Contains(root)).ToBeTrue();
-			});
+		TArray<Id> roots;
+		GetIdParentRoots({ctx}, grandchild, roots, false);
+		Expect(roots.Size()).ToEqual(1);
+		Expect(roots[0]).ToEqual(root);
+	});
 
-			It("Handles children from different trees", []()
-			{
-				Id root2    = AddId(ctx);
-				Id childOf2 = AddId(ctx);
-				AttachId({ctx}, root2, childOf2);
+	It("CanGetRootsFromLeavesOfDifferentTrees", []()
+	{
+		const Id root2    = AddId(ctx);
+		const Id childOf2 = AddId(ctx);
+		AttachId({ctx}, root, child1);
+		AttachId({ctx}, child1, grandchild);
+		AttachId({ctx}, root2, childOf2);
 
-				TArray<Id> roots;
-				GetIdParentRoots({ctx}, {grandchild, childOf2}, roots, false);
-				Expect(roots.Size()).ToEqual(2);
-				Expect(roots.Contains(root)).ToBeTrue();
-				Expect(roots.Contains(root2)).ToBeTrue();
-			});
+		TArray<Id> roots;
+		GetIdParentRoots({ctx}, {grandchild, childOf2}, roots, false);
+		Expect(roots.Size()).ToEqual(2);
+		Expect(roots.Contains(root)).ToBeTrue();
+		Expect(roots.Contains(root2)).ToBeTrue();
+	});
 
-			It("Considers input entities as roots when considerChildren flag is set", []()
-			{
-				TArray<Id> roots;
-				GetIdParentRoots({ctx}, {root, grandchild}, roots, true);
-				Expect(roots.Size()).ToEqual(1);
-				Expect(roots.Contains(root)).ToBeTrue();
-			});
+	It("CanConsiderInputAsRoots", []()
+	{
+		AttachId({ctx}, root, child1);
+		AttachId({ctx}, child1, grandchild);
 
-			It("Returns empty for empty input", []()
-			{
-				TArray<Id> roots;
-				GetIdParentRoots({ctx}, {}, roots, false);
-				Expect(roots.IsEmpty()).ToBeTrue();
-			});
+		TArray<Id> roots;
+		GetIdParentRoots({ctx}, {root, grandchild}, roots, true);
+		Expect(roots.Size()).ToEqual(1);
+		Expect(roots.Contains(root)).ToBeTrue();
+	});
 
-			It("Returns empty for entities with no parent", []()
-			{
-				TArray<Id> roots;
-				GetIdParentRoots({ctx}, child2, roots, false);
-				Expect(roots.IsEmpty()).ToBeTrue();
-			});
-		});
+	It("GetParentRootsOfEmptyInputIsEmpty", []()
+	{
+		TArray<Id> roots;
+		GetIdParentRoots({ctx}, TView<const Id>{}, roots, false);
+		Expect(roots.IsEmpty()).ToBeTrue();
+	});
 
-		Describe("FixParentIdLinks", []()
-		{
-			BeforeEach([]()
-			{
-				AttachId({ctx}, root, child1);
-			});
+	It("GetParentRootsWithoutParentsIsEmpty", []()
+	{
+		AttachId({ctx}, root, child1);
 
-			It("Returns false when parent-child links are already correct", []()
-			{
-				Expect(FixParentIdLinks({ctx}, root)).ToBeFalse();
-			});
+		TArray<Id> roots;
+		GetIdParentRoots({ctx}, {root, child2}, roots, false);
+		Expect(roots.IsEmpty()).ToBeTrue();
+	});
 
-			It("Fixes child->parent reference when it does not match parent's list", []()
-			{
-				ctx.Get<CChild>(child1).parent = NoId;
+	It("FixReturnsFalseForValidLinks", []()
+	{
+		AttachId({ctx}, root, child1);
+		Expect(FixParentIdLinks({ctx}, root)).ToBeFalse();
+		Expect(ValidateParentIdLinks({ctx}, root)).ToBeTrue();
+	});
 
-				Expect(FixParentIdLinks({ctx}, root)).ToBeTrue();
-				Expect(ctx.Get<CChild>(child1).parent).ToEqual(root);
-			});
+	It("FixRepairsMismatchedParent", []()
+	{
+		AttachId({ctx}, root, child1);
+		ctx.Get<CChild>(child1).parent = NoId;
 
-			It("Adds missing CChild component to orphan children", []()
-			{
-				ctx.Remove<CChild>(child1);
-				Expect(ctx.Has<CChild>(child1)).ToBeFalse();
+		Expect(ValidateParentIdLinks({ctx}, root)).ToBeFalse();
+		Expect(FixParentIdLinks({ctx}, root)).ToBeTrue();
+		Expect(ctx.Get<CChild>(child1).parent).ToEqual(root);
+		Expect(ValidateParentIdLinks({ctx}, root)).ToBeTrue();
+	});
 
-				Expect(FixParentIdLinks({ctx}, root)).ToBeTrue();
-				Expect(ctx.Has<CChild>(child1)).ToBeTrue();
-				Expect(ctx.Get<CChild>(child1).parent).ToEqual(root);
-			});
-		});
+	It("FixAddsMissingChildComponent", []()
+	{
+		AttachId({ctx}, root, child1);
+		ctx.Remove<CChild>(child1);
+		Expect(ctx.Has<CChild>(child1)).ToBeFalse();
 
-		Describe("ValidateParentIdLinks", []()
-		{
-			BeforeEach([]()
-			{
-				AttachId({ctx}, root, child1);
-			});
+		Expect(ValidateParentIdLinks({ctx}, root)).ToBeFalse();
+		Expect(FixParentIdLinks({ctx}, root)).ToBeTrue();
+		Expect(ctx.Has<CChild>(child1)).ToBeTrue();
+		Expect(ctx.Get<CChild>(child1).parent).ToEqual(root);
+	});
 
-			It("Returns true when all parent-child links are consistent", []()
-			{
-				Expect(ValidateParentIdLinks({ctx}, root)).ToBeTrue();
-			});
-
-			It("Returns false when child->parent reference is mismatched", []()
-			{
-				ctx.Get<CChild>(child1).parent = NoId;
-
-				Expect(ValidateParentIdLinks({ctx}, root)).ToBeFalse();
-			});
-
-			It("Returns false when CChild component is missing from child", []()
-			{
-				ctx.Remove<CChild>(child1);
-
-				Expect(ValidateParentIdLinks({ctx}, root)).ToBeFalse();
-			});
-		});
+	It("ValidateIgnoresMissingParents", []()
+	{
+		Expect(FixParentIdLinks({ctx}, child2)).ToBeFalse();
+		Expect(ValidateParentIdLinks({ctx}, child2)).ToBeTrue();
 	});
 });

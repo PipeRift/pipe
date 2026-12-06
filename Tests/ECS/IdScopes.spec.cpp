@@ -7,168 +7,181 @@
 using namespace p;
 
 
-struct ScopeTypeA
-{};
-struct ScopeTypeB
+namespace
 {
-	bool data;    // Not empty type
-};
-struct ScopeTypeC
-{
-	P_STRUCT(ScopeTypeC, TF_ECS_ModifyOnEdit)
+	struct FScopeA
+	{};
 
-	bool data;    // Not empty type
-};
-
-struct ScopeTypeD
-{
-	P_STRUCT(ScopeTypeD, TF_ECS_ModifyAndStoreOnEdit)
-
-	P_PROP(value)
-	String value;    // Not empty type
-};
-
-
-P_SPEC("ECS", []()
-{
-	Describe("IdScopes", []()
+	struct FScopeB
 	{
-		Describe("Templated", []()
-		{
-			It("Can cache pools", []()
-			{
-				IdContext ctx;
-				TIdScope<Writes<ScopeTypeA, ScopeTypeB>> scope{ctx};
+		bool data = false;
+	};
 
-				Expect(scope.GetPool<ScopeTypeA>()).ToEqual(ctx.GetPool<ScopeTypeA>());
-				Expect(scope.GetPool<const ScopeTypeA>()).ToEqual(ctx.GetPool<ScopeTypeA>());
-				Expect(scope.GetPool<const ScopeTypeB>()).ToEqual(ctx.GetPool<ScopeTypeB>());
-			});
+	struct FScopeModified
+	{
+		P_STRUCT(FScopeModified, TF_ECS_ModifyOnEdit)
 
-			It("Can check if contained", []()
-			{
-				IdContext ctx;
-				TPool<ScopeTypeA>& pool = ctx.AssurePool<ScopeTypeA>();
-				TIdScope<Writes<ScopeTypeA>> scope{ctx};
-				TIdScope<ScopeTypeA> scopeConst{ctx};
-				Id id = NoId;
-				Expect(scope.Has<ScopeTypeA>(id)).ToBeFalse();
-				Expect(scopeConst.Has<ScopeTypeA>(id)).ToBeFalse();
+		bool data = false;
+	};
 
-				id = AddId(ctx);
-				Expect(scope.Has<ScopeTypeA>(id)).ToBeFalse();
-				Expect(scopeConst.Has<ScopeTypeA>(id)).ToBeFalse();
+	struct FScopeStored
+	{
+		P_STRUCT(FScopeStored, TF_ECS_ModifyAndStoreOnEdit)
 
-				ctx.Add<ScopeTypeA>(id);
-				Expect(scope.Has<ScopeTypeA>(id)).ToBeTrue();
-				Expect(scopeConst.Has<ScopeTypeA>(id)).ToBeTrue();
+		P_PROP(value)
+		String value;
+	};
+}    // namespace
 
-				TIdScope<ScopeTypeA, ScopeTypeB> scope2{ctx};
-				ctx.Add<ScopeTypeB>(id);
-				Expect(scope2.Has<ScopeTypeB>(id)).ToBeTrue();
-			});
 
-			It("Can initialize superset", []()
-			{
-				IdContext ctx;
-				TPool<ScopeTypeA>& typePool = ctx.AssurePool<ScopeTypeA>();
+P_SPEC("ECS.IdScopes", []()
+{
+	It("CanCachePools", []()
+	{
+		IdContext ctx;
+		TIdScope<Writes<FScopeA, FScopeB>> scope{ctx};
 
-				TIdScope<Writes<ScopeTypeA, ScopeTypeB>> scope1{ctx};
-				TIdScope<Writes<ScopeTypeA>> superset1{scope1};
-				Expect(superset1.GetPool<ScopeTypeA>()).ToEqual(&typePool);
+		Expect(scope.GetPool<FScopeA>()).ToEqual(ctx.GetPool<FScopeA>());
+		Expect(scope.GetPool<const FScopeA>()).ToEqual(ctx.GetPool<FScopeA>());
+		Expect(scope.GetPool<const FScopeB>()).ToEqual(ctx.GetPool<FScopeB>());
+	});
 
-				TIdScope<Writes<ScopeTypeA, ScopeTypeB>> scope2{ctx};
-				TIdScope<ScopeTypeA> superset2{scope2};
-				Expect(superset2.GetPool<const ScopeTypeA>()).ToEqual(&typePool);
+	It("CanCheckContained", []()
+	{
+		IdContext ctx;
+		ctx.AssurePool<FScopeA>();
+		TIdScope<Writes<FScopeA>> writable{ctx};
+		TIdScope<FScopeA> readOnly{ctx};
 
-				TIdScope<Writes<ScopeTypeA, ScopeTypeB>> scope3{ctx};
-				TIdScope<ScopeTypeA> superset3{scope3};
-				Expect(superset1.GetPool<ScopeTypeA>()).ToEqual(&typePool);
-			});
+		Expect(writable.Has<FScopeA>(NoId)).ToBeFalse();
+		Expect(readOnly.Has<FScopeA>(NoId)).ToBeFalse();
 
-			It("Can mark modify", []()
-			{
-				IdContext ctx;
-				Id id = AddId(ctx);
-				TIdScope<Writes<CMdfd<ScopeTypeC>>> scope1{ctx};
-				Expect(scope1.Has<CMdfd<ScopeTypeC>>(id)).ToBeFalse();
-				scope1.Modify<ScopeTypeC>(id);
-				Expect(scope1.Has<CMdfd<ScopeTypeC>>(id)).ToBeTrue();
-				Expect(scope1.IsModified<ScopeTypeC>(id)).ToBeTrue();
+		const Id id = AddId(ctx);
+		Expect(writable.Has<FScopeA>(id)).ToBeFalse();
+		Expect(readOnly.Has<FScopeA>(id)).ToBeFalse();
 
-				scope1.Remove<CMdfd<ScopeTypeC>>(id);
-				Expect(scope1.Has<CMdfd<ScopeTypeC>>(id)).ToBeFalse();
-				Expect(scope1.IsModified<ScopeTypeC>(id)).ToBeFalse();
+		ctx.Add<FScopeA>(id);
+		Expect(writable.Has<FScopeA>(id)).ToBeTrue();
+		Expect(readOnly.Has<FScopeA>(id)).ToBeTrue();
 
-				scope1.Modify<ScopeTypeC>(id);
-				Expect(scope1.Has<CMdfd<ScopeTypeC>>(id)).ToBeTrue();
-				Expect(scope1.IsModified<ScopeTypeC>(id)).ToBeTrue();
-			});
+		TIdScope<FScopeA, FScopeB> multiple{ctx};
+		ctx.Add<FScopeB>(id);
+		Expect(multiple.Has<FScopeB>(id)).ToBeTrue();
+	});
 
-			It("Keeps the live value when storing the last modified value", []()
-			{
-				IdContext ctx;
-				Id id = AddId(ctx);
-				TIdScope<Writes<ScopeTypeD>, CMdfd<ScopeTypeD>> scope{ctx};
-				scope.Add<ScopeTypeD>(id, ScopeTypeD{String{"hello"}});
+	It("CanInitializeSuperset", []()
+	{
+		IdContext ctx;
+		TPool<FScopeA>& pool = ctx.AssurePool<FScopeA>();
 
-				// Simulate the dirty pool having been flushed, so the next get is the
-				// first one to store the last value
-				scope.ClearPool<CMdfd<ScopeTypeD>>();
+		TIdScope<Writes<FScopeA, FScopeB>> writable{ctx};
+		TIdScope<Writes<FScopeA>> writableSuperset{writable};
+		Expect(writableSuperset.GetPool<FScopeA>()).ToEqual(&pool);
 
-				// Reading it marks it modified without consuming the live value
-				Expect(scope.Get<ScopeTypeD>(id).value == String{"hello"}).ToBeTrue();
-				Expect(scope.IsModified<ScopeTypeD>(id)).ToBeTrue();
+		TIdScope<FScopeA> readOnlySuperset{writable};
+		Expect(readOnlySuperset.GetPool<const FScopeA>()).ToEqual(&pool);
+	});
 
-				const auto& modified = scope.Get<CMdfd<ScopeTypeD>>(id);
-				Expect(modified.Last.value == String{"hello"}).ToBeTrue();
+	It("CanGetOrAdd", []()
+	{
+		IdContext ctx;
+		const Id id    = AddId(ctx);
+		const Id other = AddId(ctx);
+		TIdScope<Writes<FScopeB>> scope{ctx};
 
-				// Removing it stores its value, since it's gone right after
-				scope.ClearPool<CMdfd<ScopeTypeD>>();
-				scope.Remove<ScopeTypeD>(id);
-				Expect(scope.Has<ScopeTypeD>(id)).ToBeFalse();
-				Expect(scope.Get<CMdfd<ScopeTypeD>>(id).Last.value == String{"hello"}).ToBeTrue();
-			});
+		Expect(scope.TryGet<const FScopeB>(id)).ToEqual(nullptr);
+		scope.GetOrAdd<FScopeB>(id).data = true;
+		Expect(scope.Has<FScopeB>(id)).ToBeTrue();
 
-			It("Can mark modify automatically", []()
-			{
-				IdContext ctx;
-				Id id         = AddId(ctx);
-				using MyScope = TIdScope<Writes<ScopeTypeC, ScopeTypeB>, CMdfd<ScopeTypeB>>;
-				MyScope scope{ctx};
-				Expect(MyScope::WDependencies::Contains<CMdfd<ScopeTypeC>>()).ToBeTrue();
-				Expect(MyScope::WDependencies::Contains<CMdfd<ScopeTypeB>>()).ToBeFalse();
-				Expect(MyScope::RWDependencies::Contains<CMdfd<ScopeTypeC>>()).ToBeTrue();
-				Expect(MyScope::RWDependencies::Contains<CMdfd<ScopeTypeB>>()).ToBeTrue();
+		// Getting an existing component keeps its value.
+		Expect(scope.GetOrAdd<FScopeB>(id).data).ToBeTrue();
 
-				scope.Add<ScopeTypeC>(id);    // Type B should be auto modified
-				Expect(scope.IsModified<ScopeTypeC>(id)).ToBeTrue();
-				scope.Add<ScopeTypeB>(id);    // Type B should not be auto modified
-				Expect(scope.IsModified<ScopeTypeB>(id)).ToBeFalse();
+		// Missing components return null instead of asserting.
+		Expect(scope.TryGet<const FScopeB>(other)).ToEqual(nullptr);
+	});
 
-				scope.ClearPool<CMdfd<ScopeTypeC>>();
-				Expect(scope.IsModified<ScopeTypeC>(id)).ToBeFalse();
+	It("CanMarkModified", []()
+	{
+		IdContext ctx;
+		const Id id = AddId(ctx);
+		TIdScope<Writes<CMdfd<FScopeModified>>> scope{ctx};
 
-				scope.Has<ScopeTypeC>(id);    // Has should never mark modify
-				Expect(scope.IsModified<ScopeTypeC>(id)).ToBeFalse();
+		Expect(scope.Has<CMdfd<FScopeModified>>(id)).ToBeFalse();
+		scope.Modify<FScopeModified>(id);
+		Expect(scope.Has<CMdfd<FScopeModified>>(id)).ToBeTrue();
+		Expect(scope.IsModified<FScopeModified>(id)).ToBeTrue();
 
-				scope.Get<const ScopeTypeC>(id);
-				Expect(scope.IsModified<ScopeTypeC>(id)).ToBeFalse();
-				scope.Get<ScopeTypeC>(id);
-				Expect(scope.IsModified<ScopeTypeC>(id)).ToBeTrue();
-				scope.Add<ScopeTypeB>(id);    // Type B should not be auto modified
-				Expect(scope.IsModified<ScopeTypeB>(id)).ToBeFalse();
+		scope.Remove<CMdfd<FScopeModified>>(id);
+		Expect(scope.Has<CMdfd<FScopeModified>>(id)).ToBeFalse();
+		Expect(scope.IsModified<FScopeModified>(id)).ToBeFalse();
 
-				scope.ClearPool<CMdfd<ScopeTypeC>>();
+		scope.Modify<FScopeModified>(id);
+		Expect(scope.Has<CMdfd<FScopeModified>>(id)).ToBeTrue();
+		Expect(scope.IsModified<FScopeModified>(id)).ToBeTrue();
+	});
 
-				scope.Remove<ScopeTypeC>(id);
-				Expect(scope.Has<ScopeTypeC>(id)).ToBeFalse();
-				Expect(scope.IsModified<ScopeTypeC>(id)).ToBeTrue();
+	It("StoresLastValueWhenModified", []()
+	{
+		IdContext ctx;
+		const Id id = AddId(ctx);
+		TIdScope<Writes<FScopeStored>, CMdfd<FScopeStored>> scope{ctx};
+		scope.Add<FScopeStored>(id, FScopeStored{String{"hello"}});
 
-				scope.Remove<ScopeTypeB>(id);    // Type B should not be auto modified
-				Expect(scope.Has<ScopeTypeB>(id)).ToBeFalse();
-				Expect(scope.IsModified<ScopeTypeB>(id)).ToBeFalse();
-			});
-		});
+		// Simulate the dirty pool having been flushed, so the next get is the
+		// first one to store the last value.
+		scope.ClearPool<CMdfd<FScopeStored>>();
+
+		// Reading it marks it modified without consuming the live value.
+		Expect(scope.Get<FScopeStored>(id).value == String{"hello"}).ToBeTrue();
+		Expect(scope.IsModified<FScopeStored>(id)).ToBeTrue();
+		Expect(scope.Get<CMdfd<FScopeStored>>(id).Last.value == String{"hello"}).ToBeTrue();
+
+		// Removing it stores its value, since it is gone right after.
+		scope.ClearPool<CMdfd<FScopeStored>>();
+		scope.Remove<FScopeStored>(id);
+		Expect(scope.Has<FScopeStored>(id)).ToBeFalse();
+		Expect(scope.Get<CMdfd<FScopeStored>>(id).Last.value == String{"hello"}).ToBeTrue();
+	});
+
+	It("CanAutoMarkModified", []()
+	{
+		IdContext ctx;
+		const Id id = AddId(ctx);
+		using FMyScope = TIdScope<Writes<FScopeModified, FScopeB>, CMdfd<FScopeB>>;
+		FMyScope scope{ctx};
+
+		Expect(FMyScope::WDependencies::Contains<CMdfd<FScopeModified>>()).ToBeTrue();
+		Expect(FMyScope::WDependencies::Contains<CMdfd<FScopeB>>()).ToBeFalse();
+		Expect(FMyScope::RWDependencies::Contains<CMdfd<FScopeModified>>()).ToBeTrue();
+		Expect(FMyScope::RWDependencies::Contains<CMdfd<FScopeB>>()).ToBeTrue();
+
+		scope.Add<FScopeModified>(id);    // B is auto modified
+		Expect(scope.IsModified<FScopeModified>(id)).ToBeTrue();
+		scope.Add<FScopeB>(id);    // B is not auto modified
+		Expect(scope.IsModified<FScopeB>(id)).ToBeFalse();
+
+		scope.ClearPool<CMdfd<FScopeModified>>();
+		Expect(scope.IsModified<FScopeModified>(id)).ToBeFalse();
+
+		scope.Has<FScopeModified>(id);    // Has never marks modified
+		Expect(scope.IsModified<FScopeModified>(id)).ToBeFalse();
+
+		scope.Get<const FScopeModified>(id);
+		Expect(scope.IsModified<FScopeModified>(id)).ToBeFalse();
+		scope.Get<FScopeModified>(id);
+		Expect(scope.IsModified<FScopeModified>(id)).ToBeTrue();
+
+		scope.Add<FScopeB>(id);    // B is not auto modified
+		Expect(scope.IsModified<FScopeB>(id)).ToBeFalse();
+
+		scope.ClearPool<CMdfd<FScopeModified>>();
+
+		scope.Remove<FScopeModified>(id);
+		Expect(scope.Has<FScopeModified>(id)).ToBeFalse();
+		Expect(scope.IsModified<FScopeModified>(id)).ToBeTrue();
+
+		scope.Remove<FScopeB>(id);    // B is not auto modified
+		Expect(scope.Has<FScopeB>(id)).ToBeFalse();
+		Expect(scope.IsModified<FScopeB>(id)).ToBeFalse();
 	});
 });

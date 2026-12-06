@@ -7,63 +7,237 @@
 using namespace p;
 
 
-struct ECSTypeA
+namespace
 {
-	bool value = false;
-};
-struct ECSTypeB
-{};
-
-
-P_SPEC("ECS", []()
-{
-	It("Can copy context", []()
+	struct FModel
 	{
-		static IdContext* ctxPtr = nullptr;
+		i32 value = 0;
+	};
 
-		IdContext origin;
-		Id id = AddId(origin);
+	struct FTag
+	{};
+}    // namespace
 
-		ctxPtr = &origin;
-		origin.Add<ECSTypeA>(id);
 
-		IdContext target{origin};
-		Expect(origin.IsValid(id)).ToEqual(true);
-		Expect(origin.Has<ECSTypeA>(id)).ToEqual(true);
-		Expect(target.IsValid(id)).ToEqual(true);
-		Expect(target.Has<ECSTypeA>(id)).ToEqual(true);
+P_SPEC("ECS.Context", []()
+{
+	It("CanCreateIds", []()
+	{
+		IdContext ctx;
+		Expect(ctx.Size()).ToEqual(0);
 
-		ctxPtr = &target;
-		target.Add<ECSTypeB>(id);
-		Expect(target.Has<ECSTypeB>(id)).ToEqual(true);
+		const Id id = AddId(ctx);
+		Expect(IsNone(id)).ToBeFalse();
+		Expect(ctx.IsValid(id)).ToBeTrue();
+		Expect(ctx.Size()).ToEqual(1);
+
+		TArray<Id> many{4};
+		AddId(ctx, many);
+		Expect(ctx.Size()).ToEqual(5);
+		for (Id other : many)
+		{
+			Expect(ctx.IsValid(other)).ToBeTrue();
+			Expect(other).ToNotEqual(id);
+		}
 	});
 
-	It("Can move context", []()
+	It("CanRemoveInstant", []()
 	{
-		static IdContext* ctxPtr = nullptr;
+		IdContext ctx;
+		const Id id = AddId(ctx);
+		ctx.Add<FModel>(id, FModel{3});
 
-		IdContext origin;
-		Id id = AddId(origin);
-
-		ctxPtr = &origin;
-		origin.Add<ECSTypeA>(id);
-		Expect(origin.Has<ECSTypeA>(id)).ToEqual(true);
-
-		IdContext target{Move(origin)};
-		Expect(origin.IsValid(id)).ToEqual(false);
-
-		Expect(target.IsValid(id)).ToEqual(true);
-		Expect(target.Has<ECSTypeA>(id)).ToEqual(true);
-
-		ctxPtr = &target;
-		target.Add<ECSTypeB>(id);
-		Expect(target.Has<ECSTypeB>(id)).ToEqual(true);
+		Expect(RmId(ctx, id, RmIdFlags::Instant)).ToBeTrue();
+		Expect(ctx.IsValid(id)).ToBeFalse();
+		Expect(ctx.WasRemoved(id)).ToBeTrue();
+		Expect(ctx.Has<FModel>(id)).ToBeFalse();
+		Expect(ctx.Size()).ToEqual(0);
 	});
 
-	It("Can assure pool", []()
+	It("CanRemoveDeferred", []()
 	{
-		IdContext origin;
-		TPool<ECSTypeA>& pool = origin.AssurePool<ECSTypeA>();
-		Expect(pool.Size()).ToEqual(0);
+		IdContext ctx;
+		const Id id = AddId(ctx);
+
+		Expect(RmId(ctx, id)).ToBeTrue();
+		Expect(ctx.IsValid(id)).ToBeFalse();
+		Expect(ctx.Has<CRemoved>(id)).ToBeTrue();
+		Expect(ctx.Size()).ToEqual(0);
+
+		Expect(FlushDeferredRemovals(ctx)).ToBeTrue();
+		Expect(ctx.Has<CRemoved>(id)).ToBeFalse();
+		// Flushing with nothing pending reports false.
+		Expect(FlushDeferredRemovals(ctx)).ToBeFalse();
+	});
+
+	It("CannotRemoveUnknownId", []()
+	{
+		IdContext ctx;
+		const Id id = AddId(ctx);
+		RmId(ctx, id, RmIdFlags::Instant);
+
+		Expect(RmId(ctx, id, RmIdFlags::Instant)).ToBeFalse();
+		Expect(ctx.Size()).ToEqual(0);
+	});
+
+	It("ReusesIndicesWithNewVersion", []()
+	{
+		IdContext ctx;
+		const Id id = AddId(ctx);
+		RmId(ctx, id, RmIdFlags::Instant);
+
+		const Id recycled = AddId(ctx);
+		Expect(recycled.GetIndex()).ToEqual(id.GetIndex());
+		Expect(recycled.GetVersion()).ToBeGreater(id.GetVersion());
+		Expect(ctx.IsValid(recycled)).ToBeTrue();
+		Expect(ctx.IsValid(id)).ToBeFalse();
+	});
+
+	It("CanEachLiveEntities", []()
+	{
+		IdContext ctx;
+		TArray<Id> ids{4};
+		AddId(ctx, ids);
+		RmId(ctx, ids[1], RmIdFlags::Instant);
+		RmId(ctx, ids[2], RmIdFlags::Instant);
+
+		i32 count = 0;
+		ctx.Each([&count](Id id)
+		{
+			++count;
+		});
+		Expect(count).ToEqual(2);
+	});
+
+	It("CanDetectOrphans", []()
+	{
+		IdContext ctx;
+		const Id withComponent = AddId(ctx);
+		const Id withoutComponent = AddId(ctx);
+		ctx.Add<FTag>(withComponent);
+
+		Expect(ctx.IsOrphan(withComponent)).ToBeFalse();
+		Expect(ctx.IsOrphan(withoutComponent)).ToBeTrue();
+	});
+
+	It("CanCopyContext", []()
+	{
+		IdContext source;
+		const Id id = AddId(source);
+		source.Add<FModel>(id, FModel{5});
+
+		IdContext copy{source};
+		Expect(copy.IsValid(id)).ToBeTrue();
+		Expect(copy.Has<FModel>(id)).ToBeTrue();
+		Expect(copy.Get<FModel>(id).value).ToEqual(5);
+
+		// Mutating the copy leaves the source untouched.
+		copy.Get<FModel>(id).value = 9;
+		Expect(source.Get<FModel>(id).value).ToEqual(5);
+	});
+
+	It("CanCopyPendingDeferredRemovals", []()
+	{
+		IdContext source;
+		const Id id = AddId(source);
+		RmId(source, id);
+
+		IdContext copy{source};
+		Expect(copy.IsValid(id)).ToBeFalse();
+		Expect(copy.Has<CRemoved>(id)).ToBeTrue();
+		FlushDeferredRemovals(copy);
+		Expect(copy.Has<CRemoved>(id)).ToBeFalse();
+	});
+
+	It("CanMoveContext", []()
+	{
+		IdContext source;
+		const Id id = AddId(source);
+		source.Add<FModel>(id, FModel{8});
+
+		IdContext target{Move(source)};
+		Expect(source.IsValid(id)).ToBeFalse();
+		Expect(target.IsValid(id)).ToBeTrue();
+		Expect(target.Get<FModel>(id).value).ToEqual(8);
+
+		// The moved-from context is still usable and independent.
+		const Id other = AddId(source);
+		Expect(source.IsValid(other)).ToBeTrue();
+		Expect(source.Size()).ToEqual(1);
+		Expect(target.Size()).ToEqual(1);
+	});
+
+	It("CanResetAndClearStatics", []()
+	{
+		IdContext ctx;
+		const Id id = AddId(ctx);
+		ctx.SetStatic<FModel>({4});
+		ctx.Reset();
+
+		Expect(ctx.IsValid(id)).ToBeFalse();
+		Expect(ctx.Size()).ToEqual(0);
+		Expect(ctx.HasStatic<FModel>()).ToBeFalse();
+	});
+
+	It("CanResetKeepingStatics", []()
+	{
+		IdContext ctx;
+		const Id id = AddId(ctx);
+		ctx.SetStatic<FModel>({4});
+		ctx.Reset(true);
+
+		Expect(ctx.IsValid(id)).ToBeFalse();
+		Expect(ctx.HasStatic<FModel>()).ToBeTrue();
+		Expect(ctx.GetStatic<FModel>().value).ToEqual(4);
+	});
+
+	It("CanCreatePoolsOnDemand", []()
+	{
+		IdContext ctx;
+		Expect(ctx.GetPool<FModel>()).ToEqual(nullptr);
+		Expect(ctx.AssurePool<FModel>().Size()).ToEqual(0);
+		Expect(ctx.GetPool<FModel>()).ToNotEqual(nullptr);
+	});
+
+	It("RemovesChildrenWithEntity", []()
+	{
+		IdContext ctx;
+		const Id root = AddId(ctx);
+		const Id child = AddId(ctx);
+		const Id grandchild = AddId(ctx);
+		AttachId({ctx}, root, child);
+		AttachId({ctx}, child, grandchild);
+
+		RmId(ctx, root, RmIdFlags::Instant);
+		Expect(ctx.IsValid(root)).ToBeFalse();
+		Expect(ctx.IsValid(child)).ToBeFalse();
+		Expect(ctx.IsValid(grandchild)).ToBeFalse();
+	});
+
+	It("KeepsChildrenWhenRequested", []()
+	{
+		IdContext ctx;
+		const Id root = AddId(ctx);
+		const Id child = AddId(ctx);
+		AttachId({ctx}, root, child);
+
+		RmId(ctx, root, RmIdFlags::Instant | RmIdFlags::KeepChildren);
+		Expect(ctx.IsValid(root)).ToBeFalse();
+		Expect(ctx.IsValid(child)).ToBeTrue();
+	});
+
+	It("RemovesChildrenDeferred", []()
+	{
+		IdContext ctx;
+		const Id root = AddId(ctx);
+		const Id child = AddId(ctx);
+		AttachId({ctx}, root, child);
+
+		RmId(ctx, root);
+		Expect(ctx.IsValid(root)).ToBeFalse();
+		Expect(ctx.IsValid(child)).ToBeFalse();
+		Expect(ctx.Has<CRemoved>(child)).ToBeTrue();
+		FlushDeferredRemovals(ctx);
+		Expect(ctx.Has<CRemoved>(child)).ToBeFalse();
 	});
 });
