@@ -245,8 +245,7 @@ namespace p
 		{
 			return NoId;
 		}
-		// Exclusively owned: the index was never handed out, so no other thread
-		// can observe this slot before the store below.
+		// Exclusively owned: no other thread can observe this slot.
 		slot.store(PackLive(version), std::memory_order_relaxed);
 		return MakeId(index, version);
 	}

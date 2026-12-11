@@ -294,17 +294,11 @@ namespace p
 	//
 #pragma region Id Register
 	/**
-	 * IdRegistry tracks the existance and versioning of ids. Used internally by the ECS
-	 * context.
+	 * Tracks the existence and versioning of ids.
 	 *
-	 * Slots are atomic parity words in one growable array: even = Free(next
-	 * version), odd = Live(current version). Reads (`IsValid`, `WasRemoved`,
-	 * `GetValidVersion`) are lock-free atomic loads. Create/remove claim slots
-	 * with CAS; fresh and recycled indices are batched per thread so steady-state
-	 * allocation takes no locks. A Pipe spin lock only serializes array growth,
-	 * the free list, and the deferred-removal list. Deferred ids are invalid
-	 * immediately but their indices only become reusable at flush, after pool
-	 * cleanup.
+	 * Slots are atomic parity words (even = free, odd = live), so reads are
+	 * lock-free. A spin lock only serializes growth, the free list and deferred
+	 * removals.
 	 */
 	struct P_API IdRegistry
 	{
@@ -393,10 +387,7 @@ namespace p
 		}
 		Block* LoadBlockCached(Index index) const
 		{
-			// Blocks are never moved or freed, so a thread-local last-block
-			// cache stays valid for this instance and turns repeat checks in
-			// the same block into a single slot load. Keyed by instanceId so
-			// a destroyed registry's cache can never match a new instance.
+			// Blocks never move, so the last block can be cached per thread.
 			thread_local const IdRegistry* cachedOwner = nullptr;
 			thread_local u64 cachedInstance            = 0;
 			thread_local Block* cachedBlock            = nullptr;
