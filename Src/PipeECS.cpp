@@ -122,6 +122,9 @@ namespace p
 			{
 				return fresh;
 			}
+			// Lost the race: the published block wins, release ours.
+			std::destroy_at(fresh);
+			p::Free<Block>(*arena, fresh, 1);
 			return expected;
 		}
 
@@ -169,6 +172,7 @@ namespace p
 	void IdRegistry::PushFreeLocal(Index index)
 	{
 		TlsCache& cache = CacheFor(instanceId);
+		P_CheckMsg(cache.freeCount < 256, "Thread-local free list overflow");
 		cache.freeList[cache.freeCount++] = index;
 		if (cache.freeCount == 256)
 		{
@@ -178,10 +182,35 @@ namespace p
 		}
 	}
 
-	Id IdRegistry::Claim(Index index)
+	IdRegistry::Block* IdRegistry::BlockCache::Find(const IdRegistry& registry, Index index)
 	{
-		Block* block             = EnsureBlock(index);
-		std::atomic<u32>& slot   = block->slots[index % BlockSlots];
+		const u32 b = index / BlockSlots;
+		if (block && blockIndex == b && owner == &registry && instance == registry.instanceId)
+		{
+			return block;
+		}
+		owner      = &registry;
+		instance   = registry.instanceId;
+		block      = registry.LoadBlock(index);
+		blockIndex = b;
+		return block;
+	}
+
+	IdRegistry::Block* IdRegistry::BlockCache::Get(IdRegistry& registry, Index index)
+	{
+		Block* found = Find(registry, index);
+		if (!found)
+		{
+			found = registry.EnsureBlock(index);
+			block = found;
+		}
+		return found;
+	}
+
+	Id IdRegistry::Claim(Index index, BlockCache& cache)
+	{
+		Block* block           = cache.Get(*this, index);
+		std::atomic<u32>& slot = block->slots[index % BlockSlots];
 		u32 w                  = slot.load(std::memory_order_acquire);
 		while (true)
 		{
@@ -197,20 +226,51 @@ namespace p
 			if (slot.compare_exchange_weak(w, PackLive(version),
 			        std::memory_order_acq_rel, std::memory_order_acquire))
 			{
-				liveShards[ThreadShard()].value.fetch_add(1, std::memory_order_relaxed);
 				return MakeId(index, version);
 			}
 		}
 	}
 
+	Id IdRegistry::ClaimFresh(Index index, BlockCache& cache)
+	{
+		Block* block           = cache.Get(*this, index);
+		std::atomic<u32>& slot = block->slots[index % BlockSlots];
+		const u32 w            = slot.load(std::memory_order_relaxed);
+		if (IsLive(w))
+		{
+			return NoId;
+		}
+		const Version version = VersionOf(w);
+		if (version >= RetireVersion)
+		{
+			return NoId;
+		}
+		// Exclusively owned: the index was never handed out, so no other thread
+		// can observe this slot before the store below.
+		slot.store(PackLive(version), std::memory_order_relaxed);
+		return MakeId(index, version);
+	}
+
 	Id IdRegistry::CreateOne()
 	{
-		TlsCache& cache = CacheFor(instanceId);
+		thread_local BlockCache blockCache;
+		TlsCache& cache    = CacheFor(instanceId);
+		const Id created   = CreateOneRaw(cache, blockCache);
+		if (created != NoId)
+		{
+			liveShards[ThreadShard()].value.fetch_add(1, std::memory_order_relaxed);
+		}
+		return created;
+	}
+
+	P_FORCEINLINE Id IdRegistry::CreateOneRaw(TlsCache& cache, BlockCache& blockCache)
+	{
 		while (true)
 		{
 			if (cache.freeCount > 0)
 			{
-				if (Id created = Claim(cache.freeList[--cache.freeCount]); created != NoId)
+				if (Id created = Claim(cache.freeList[--cache.freeCount], blockCache);
+				    created != NoId)
 				{
 					return created;
 				}
@@ -218,7 +278,8 @@ namespace p
 			}
 			if (cache.freshPos < cache.freshCount)
 			{
-				if (Id created = Claim(cache.fresh[cache.freshPos++]); created != NoId)
+				if (Id created = ClaimFresh(cache.fresh[cache.freshPos++], blockCache);
+				    created != NoId)
 				{
 					return created;
 				}
@@ -264,8 +325,14 @@ namespace p
 
 	bool IdRegistry::TransitionRemove(Id id, bool deferred)
 	{
+		thread_local BlockCache blockCache;
+		return TransitionRemove(id, deferred, blockCache);
+	}
+
+	bool IdRegistry::TransitionRemove(Id id, bool deferred, BlockCache& blockCache)
+	{
 		const Index index      = id.GetIndex();
-		Block* block           = LoadBlock(index);
+		Block* block           = blockCache.Find(*this, index);
 		if (!block)
 		{
 			return false;
@@ -285,7 +352,6 @@ namespace p
 			if (slot.compare_exchange_weak(w, desired, std::memory_order_acq_rel,
 			        std::memory_order_acquire))
 			{
-				liveShards[ThreadShard()].value.fetch_sub(1, std::memory_order_relaxed);
 				if (deferred)
 				{
 					ScopedLock lock{mutex};
@@ -304,40 +370,51 @@ namespace p
 	{
 		// Abandon this thread's cached indices for the previous contents.
 		{
-			TlsCache& cache   = CacheFor(instanceId);
-			cache.freeCount   = 0;
-			cache.freshPos    = cache.freshCount;
+			TlsCache& cache = CacheFor(instanceId);
+			cache.freeCount = 0;
+			cache.freshPos  = cache.freshCount;
 		}
 
 		TArray<Id> deferredCopy{*arena};
-		TArray<Index> freeIndices{*arena};
 		{
 			ScopedLock lock{const_cast<SpinLock&>(other.mutex)};
 			deferredCopy = other.deferredRemovals;
 		}
 
-		const u32 otherNext = other.nextIndex.load(std::memory_order_relaxed);
-		if (otherNext > 0)
+		TArray<Index> freeIndices{*arena};
+		const u32 otherNext = other.nextIndex.load(std::memory_order_acquire);
+		const u32 blockCount = (otherNext + BlockSlots - 1) / BlockSlots;
+		i32 deferredPos      = 0;
+		for (u32 b = 0; b < blockCount; ++b)
 		{
-			for (u32 i = 0; i < otherNext; ++i)
+			const Block* otherBlock = other.LoadBlock(Index(b * BlockSlots));
+			if (!otherBlock)
 			{
-				Block* otherBlock = other.LoadBlock(Index(i));
-				if (!otherBlock)
-				{
-					continue;
-				}
-				const u32 w = otherBlock->slots[i % BlockSlots].load(std::memory_order_relaxed);
-				Block* block = EnsureBlock(Index(i));
-				block->slots[i % BlockSlots].store(w, std::memory_order_relaxed);
+				continue;
+			}
+			Block* block = EnsureBlock(Index(b * BlockSlots));
+			const u32 base = b * BlockSlots;
+			const u32 last = Min(BlockSlots, otherNext - base);
+			for (u32 i = 0; i < last; ++i)
+			{
+				const u32 w = otherBlock->slots[i].load(std::memory_order_relaxed);
+				block->slots[i].store(w, std::memory_order_relaxed);
 				if (!IsLive(w) && VersionOf(w) < RetireVersion)
 				{
-					freeIndices.Add(Index(i));
+					// Deferred indices stay out of the free list until flush.
+					const Index index = Index(base + i);
+					while (deferredPos < deferredCopy.Size()
+					       && deferredCopy[deferredPos].GetIndex() < index)
+					{
+						++deferredPos;
+					}
+					if (deferredPos < deferredCopy.Size()
+					    && deferredCopy[deferredPos].GetIndex() == index)
+					{
+						continue;
+					}
+					freeIndices.Add(index);
 				}
-			}
-			// Deferred indices stay out of the free list until flush in the copy too.
-			for (const Id& deferred : deferredCopy)
-			{
-				freeIndices.Remove(deferred.GetIndex());
 			}
 		}
 
@@ -414,30 +491,48 @@ namespace p
 
 	void IdRegistry::Create(TView<Id> newIds)
 	{
+		TlsCache& cache = CacheFor(instanceId);
+		BlockCache blockCache;
+		u32 created = 0;
 		for (Id& newId : newIds)
 		{
-			newId = CreateOne();
+			newId = CreateOneRaw(cache, blockCache);
+			created += newId != NoId ? 1u : 0u;
+		}
+		if (created > 0)
+		{
+			liveShards[ThreadShard()].value.fetch_add(created, std::memory_order_relaxed);
 		}
 	}
 
 	bool IdRegistry::RemoveInstant(TView<const Id> ids)
 	{
-		bool removed = false;
+		BlockCache blockCache;
+		u32 removed = 0;
 		for (const Id id : ids)
 		{
-			removed = TransitionRemove(id, false) || removed;
+			removed += TransitionRemove(id, false, blockCache) ? 1u : 0u;
 		}
-		return removed;
+		if (removed > 0)
+		{
+			liveShards[ThreadShard()].value.fetch_sub(removed, std::memory_order_relaxed);
+		}
+		return removed > 0;
 	}
 
 	bool IdRegistry::Remove(TView<const Id> ids)
 	{
-		bool removed = false;
+		BlockCache blockCache;
+		u32 removed = 0;
 		for (const Id id : ids)
 		{
-			removed = TransitionRemove(id, true) || removed;
+			removed += TransitionRemove(id, true, blockCache) ? 1u : 0u;
 		}
-		return removed;
+		if (removed > 0)
+		{
+			liveShards[ThreadShard()].value.fetch_sub(removed, std::memory_order_relaxed);
+		}
+		return removed > 0;
 	}
 
 	bool IdRegistry::FlushDeferredRemovals()

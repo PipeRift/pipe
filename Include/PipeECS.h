@@ -365,6 +365,18 @@ namespace p
 			return Version(w >> 1);
 		}
 
+		/** Last-block hint reused across a batch of index operations. */
+		struct BlockCache
+		{
+			const IdRegistry* owner = nullptr;
+			u64 instance            = 0;
+			Block* block            = nullptr;
+			u32 blockIndex          = 0xFFFFFFFFu;
+
+			Block* Find(const IdRegistry& registry, Index index);
+			Block* Get(IdRegistry& registry, Index index);
+		};
+
 		Directory* AllocDirectory(u32 capacity);
 		Block* AllocBlock();
 		Block* LoadBlock(Index index) const
@@ -379,7 +391,7 @@ namespace p
 			return dir && ob < dir->capacity ? dir->entries[ob].load(std::memory_order_acquire)
 			                                  : nullptr;
 		}
-		u32 LoadWord(Index index) const
+		Block* LoadBlockCached(Index index) const
 		{
 			// Blocks are never moved or freed, so a thread-local last-block
 			// cache stays valid for this instance and turns repeat checks in
@@ -391,31 +403,33 @@ namespace p
 			thread_local u32 cachedBlockIndex          = 0xFFFFFFFFu;
 
 			const u32 blockIndex = index / BlockSlots;
-			Block* block;
 			if (cachedBlock && cachedOwner == this && cachedInstance == instanceId
 			    && cachedBlockIndex == blockIndex)
 			{
-				block = cachedBlock;
+				return cachedBlock;
 			}
-			else
-			{
-				block            = LoadBlock(index);
-				cachedOwner      = this;
-				cachedInstance   = instanceId;
-				cachedBlockIndex = blockIndex;
-				cachedBlock      = block;
-			}
-			if (!block)
-			{
-				return PackFree(RetireVersion);
-			}
-			return block->slots[index % BlockSlots].load(std::memory_order_acquire);
+			Block* block     = LoadBlock(index);
+			cachedOwner      = this;
+			cachedInstance   = instanceId;
+			cachedBlockIndex = blockIndex;
+			cachedBlock      = block;
+			return block;
+		}
+		u32 LoadWord(Index index) const
+		{
+			const Block* block = LoadBlockCached(index);
+			return block ? block->slots[index % BlockSlots].load(std::memory_order_acquire)
+			             : PackFree(RetireVersion);
 		}
 		static u32 ThreadShard();
 		Block* EnsureBlock(Index index);
-		Id Claim(Index index);
+		Id Claim(Index index, BlockCache& cache);
+		/** Claims an index that this thread exclusively owns (never published). */
+		Id ClaimFresh(Index index, BlockCache& cache);
 		Id CreateOne();
+		Id CreateOneRaw(TlsCache& cache, BlockCache& blockCache);
 		bool TransitionRemove(Id id, bool deferred);
+		bool TransitionRemove(Id id, bool deferred, BlockCache& blockCache);
 		TlsCache& CacheFor(u64 id) const;
 		void PushFreeLocal(Index index);
 		void CopyFromSnapshot(const IdRegistry& other);
@@ -452,8 +466,11 @@ namespace p
 		}
 		bool WasRemoved(Id id) const
 		{
-			return LoadBlock(id.GetIndex()) != nullptr
-			    && VersionOf(LoadWord(id.GetIndex())) > id.GetVersion();
+			const Block* block = LoadBlockCached(id.GetIndex());
+			return block != nullptr
+			    && VersionOf(block->slots[id.GetIndex() % BlockSlots].load(
+			           std::memory_order_acquire))
+			           > id.GetVersion();
 		}
 		TOptional<Version> GetValidVersion(Index idx) const
 		{
