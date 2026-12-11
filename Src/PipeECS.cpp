@@ -42,179 +42,524 @@ namespace p
 	}
 
 
-	IdRegistry::IdRegistry(IdRegistry&& other) : arena{other.arena}
+	struct IdRegistry::TlsCache
 	{
-		std::unique_lock lock{other.mutex};
-		entities         = Move(other.entities);
-		available        = Move(other.available);
-		deferredRemovals = Move(other.deferredRemovals);
+		u64 instanceId = 0;
+		Index fresh[256];
+		u32 freshCount = 0;
+		u32 freshPos   = 0;
+		Index freeList[256];
+		u32 freeCount = 0;
+	};
+
+	u32 IdRegistry::ThreadShard()
+	{
+		thread_local u32 shard = u32(std::hash<std::thread::id>{}(std::this_thread::get_id())) & 15u;
+		return shard;
 	}
+
+	u64 IdRegistry::NextInstanceId()
+	{
+		static std::atomic<u64> counter{0x9e3779b97f4a7c15ull};
+		return counter.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	IdRegistry::TlsCache& IdRegistry::CacheFor(u64 id) const
+	{
+		thread_local TlsCache caches[4];
+		thread_local u32 cursor = 0;
+		for (TlsCache& cache : caches)
+		{
+			if (cache.instanceId == id)
+			{
+				return cache;
+			}
+		}
+		TlsCache& cache  = caches[cursor++ & 3u];
+		cache            = TlsCache{};
+		cache.instanceId = id;
+		return cache;
+	}
+
+	IdRegistry::Directory* IdRegistry::AllocDirectory(u32 capacity)
+	{
+		Directory* dir = p::Alloc<Directory>(*arena, 1);
+		std::construct_at(dir);
+		dir->capacity = capacity;
+		dir->entries  = p::Alloc<std::atomic<Block*>>(*arena, capacity);
+		for (u32 i = 0; i < capacity; ++i)
+		{
+			new (&dir->entries[i]) std::atomic<Block*>(nullptr);
+		}
+		return dir;
+	}
+
+	IdRegistry::Block* IdRegistry::AllocBlock()
+	{
+		Block* block = p::Alloc<Block>(*arena, 1);
+		std::construct_at(block);
+		for (u32 i = 0; i < BlockSlots; ++i)
+		{
+			block->slots[i].store(PackFree(Version(0)), std::memory_order_relaxed);
+		}
+		return block;
+	}
+
+	IdRegistry::Block* IdRegistry::EnsureBlock(Index index)
+	{
+		const u32 b = index / BlockSlots;
+		if (b < InlineBlocks)
+		{
+			Block* block = inlineEntries[b].load(std::memory_order_acquire);
+			if (block)
+			{
+				return block;
+			}
+			Block* fresh    = AllocBlock();
+			Block* expected = nullptr;
+			if (inlineEntries[b].compare_exchange_strong(expected, fresh,
+			        std::memory_order_acq_rel, std::memory_order_acquire))
+			{
+				return fresh;
+			}
+			// Lost the race: the published block wins, release ours.
+			std::destroy_at(fresh);
+			p::Free<Block>(*arena, fresh, 1);
+			return expected;
+		}
+
+		const u32 ob = b - InlineBlocks;
+		Directory* dir = directory.load(std::memory_order_acquire);
+		Block* block   = dir && ob < dir->capacity
+			                 ? dir->entries[ob].load(std::memory_order_acquire)
+			                 : nullptr;
+		if (block)
+		{
+			return block;
+		}
+
+		ScopedLock lock{mutex};
+		dir = directory.load(std::memory_order_relaxed);
+		if (!dir || ob >= dir->capacity)
+		{
+			u32 capacity = dir ? dir->capacity * 2u : 64u;
+			while (capacity <= ob)
+			{
+				capacity *= 2u;
+			}
+			Directory* next = AllocDirectory(capacity);
+			if (dir)
+			{
+				for (u32 i = 0; i < dir->capacity; ++i)
+				{
+					next->entries[i].store(dir->entries[i].load(std::memory_order_acquire),
+					    std::memory_order_relaxed);
+				}
+			}
+			directory.store(next, std::memory_order_release);
+			dir = next;
+		}
+		block = dir->entries[ob].load(std::memory_order_relaxed);
+		if (block)
+		{
+			return block;
+		}
+		block = AllocBlock();
+		dir->entries[ob].store(block, std::memory_order_release);
+		return block;
+	}
+
+	void IdRegistry::PushFreeLocal(Index index)
+	{
+		TlsCache& cache = CacheFor(instanceId);
+		P_CheckMsg(cache.freeCount < 256, "Thread-local free list overflow");
+		cache.freeList[cache.freeCount++] = index;
+		if (cache.freeCount == 256)
+		{
+			ScopedLock lock{mutex};
+			available.Append(cache.freeList, i32(cache.freeCount));
+			cache.freeCount = 0;
+		}
+	}
+
+	IdRegistry::Block* IdRegistry::BlockCache::Find(const IdRegistry& registry, Index index)
+	{
+		const u32 b = index / BlockSlots;
+		if (block && blockIndex == b && owner == &registry && instance == registry.instanceId)
+		{
+			return block;
+		}
+		owner      = &registry;
+		instance   = registry.instanceId;
+		block      = registry.LoadBlock(index);
+		blockIndex = b;
+		return block;
+	}
+
+	IdRegistry::Block* IdRegistry::BlockCache::Get(IdRegistry& registry, Index index)
+	{
+		Block* found = Find(registry, index);
+		if (!found)
+		{
+			found = registry.EnsureBlock(index);
+			block = found;
+		}
+		return found;
+	}
+
+	Id IdRegistry::Claim(Index index, BlockCache& cache)
+	{
+		Block* block           = cache.Get(*this, index);
+		std::atomic<u32>& slot = block->slots[index % BlockSlots];
+		u32 w                  = slot.load(std::memory_order_acquire);
+		while (true)
+		{
+			if (IsLive(w))
+			{
+				return NoId;
+			}
+			const Version version = VersionOf(w);
+			if (version >= RetireVersion)
+			{
+				return NoId;
+			}
+			if (slot.compare_exchange_weak(w, PackLive(version),
+			        std::memory_order_acq_rel, std::memory_order_acquire))
+			{
+				return MakeId(index, version);
+			}
+		}
+	}
+
+	Id IdRegistry::ClaimFresh(Index index, BlockCache& cache)
+	{
+		Block* block           = cache.Get(*this, index);
+		std::atomic<u32>& slot = block->slots[index % BlockSlots];
+		const u32 w            = slot.load(std::memory_order_relaxed);
+		if (IsLive(w))
+		{
+			return NoId;
+		}
+		const Version version = VersionOf(w);
+		if (version >= RetireVersion)
+		{
+			return NoId;
+		}
+		// Exclusively owned: no other thread can observe this slot.
+		slot.store(PackLive(version), std::memory_order_relaxed);
+		return MakeId(index, version);
+	}
+
+	Id IdRegistry::CreateOne()
+	{
+		thread_local BlockCache blockCache;
+		TlsCache& cache    = CacheFor(instanceId);
+		const Id created   = CreateOneRaw(cache, blockCache);
+		if (created != NoId)
+		{
+			liveShards[ThreadShard()].value.fetch_add(1, std::memory_order_relaxed);
+		}
+		return created;
+	}
+
+	P_FORCEINLINE Id IdRegistry::CreateOneRaw(TlsCache& cache, BlockCache& blockCache)
+	{
+		while (true)
+		{
+			if (cache.freeCount > 0)
+			{
+				if (Id created = Claim(cache.freeList[--cache.freeCount], blockCache);
+				    created != NoId)
+				{
+					return created;
+				}
+				continue;
+			}
+			if (cache.freshPos < cache.freshCount)
+			{
+				if (Id created = ClaimFresh(cache.fresh[cache.freshPos++], blockCache);
+				    created != NoId)
+				{
+					return created;
+				}
+				continue;
+			}
+
+			// Refill the local free list from the shared pool.
+			{
+				ScopedLock lock{mutex};
+				const u32 count = Min(256u, u32(available.Size()));
+				if (count > 0)
+				{
+					const i32 first = available.Size() - i32(count);
+					for (u32 i = 0; i < count; ++i)
+					{
+						cache.freeList[i] = available[first + i32(i)];
+					}
+					available.RemoveLast(i32(count), Shrink::No);
+					cache.freeCount = count;
+					continue;
+				}
+			}
+
+			const u32 base  = nextIndex.fetch_add(256, std::memory_order_relaxed);
+			const u64 limit = u64(Id::indexMask) + 1;
+			if (u64(base) >= limit)
+			{
+				return NoId;
+			}
+			u32 count = 256;
+			if (u64(base) + count > limit)
+			{
+				count = u32(limit - base);
+			}
+			for (u32 i = 0; i < count; ++i)
+			{
+				cache.fresh[i] = Index(base + i);
+			}
+			cache.freshCount = count;
+			cache.freshPos   = 0;
+		}
+	}
+
+	bool IdRegistry::TransitionRemove(Id id, bool deferred)
+	{
+		thread_local BlockCache blockCache;
+		return TransitionRemove(id, deferred, blockCache);
+	}
+
+	bool IdRegistry::TransitionRemove(Id id, bool deferred, BlockCache& blockCache)
+	{
+		const Index index      = id.GetIndex();
+		Block* block           = blockCache.Find(*this, index);
+		if (!block)
+		{
+			return false;
+		}
+		std::atomic<u32>& slot = block->slots[index % BlockSlots];
+		u32 w                  = slot.load(std::memory_order_acquire);
+		while (true)
+		{
+			if (!IsLive(w) || VersionOf(w) != id.GetVersion())
+			{
+				return false;
+			}
+			const Version current = VersionOf(w);
+			const u32 next        = u32(current) + 1u;
+			const bool retire     = next >= u32(RetireVersion);
+			const u32 desired     = retire ? PackFree(RetireVersion) : PackFree(Version(next));
+			if (slot.compare_exchange_weak(w, desired, std::memory_order_acq_rel,
+			        std::memory_order_acquire))
+			{
+				if (deferred)
+				{
+					ScopedLock lock{mutex};
+					deferredRemovals.AddSorted(id);
+				}
+				else if (!retire)
+				{
+					PushFreeLocal(index);
+				}
+				return true;
+			}
+		}
+	}
+
+	void IdRegistry::CopyFromSnapshot(const IdRegistry& other)
+	{
+		// Abandon this thread's cached indices for the previous contents.
+		{
+			TlsCache& cache = CacheFor(instanceId);
+			cache.freeCount = 0;
+			cache.freshPos  = cache.freshCount;
+		}
+
+		TArray<Id> deferredCopy{*arena};
+		{
+			ScopedLock lock{const_cast<SpinLock&>(other.mutex)};
+			deferredCopy = other.deferredRemovals;
+		}
+
+		TArray<Index> freeIndices{*arena};
+		const u32 otherNext = other.nextIndex.load(std::memory_order_acquire);
+		const u32 blockCount = (otherNext + BlockSlots - 1) / BlockSlots;
+		i32 deferredPos      = 0;
+		for (u32 b = 0; b < blockCount; ++b)
+		{
+			const Block* otherBlock = other.LoadBlock(Index(b * BlockSlots));
+			if (!otherBlock)
+			{
+				continue;
+			}
+			Block* block = EnsureBlock(Index(b * BlockSlots));
+			const u32 base = b * BlockSlots;
+			const u32 last = Min(BlockSlots, otherNext - base);
+			for (u32 i = 0; i < last; ++i)
+			{
+				const u32 w = otherBlock->slots[i].load(std::memory_order_relaxed);
+				block->slots[i].store(w, std::memory_order_relaxed);
+				if (!IsLive(w) && VersionOf(w) < RetireVersion)
+				{
+					// Deferred indices stay out of the free list until flush.
+					const Index index = Index(base + i);
+					while (deferredPos < deferredCopy.Size()
+					       && deferredCopy[deferredPos].GetIndex() < index)
+					{
+						++deferredPos;
+					}
+					if (deferredPos < deferredCopy.Size()
+					    && deferredCopy[deferredPos].GetIndex() == index)
+					{
+						continue;
+					}
+					freeIndices.Add(index);
+				}
+			}
+		}
+
+		{
+			ScopedLock lock{mutex};
+			deferredRemovals = deferredCopy;
+			available.Append(freeIndices);
+		}
+
+		for (u32 i = 0; i < 16; ++i)
+		{
+			liveShards[i].value.store(other.liveShards[i].value.load(std::memory_order_relaxed),
+			    std::memory_order_relaxed);
+		}
+		nextIndex.store(otherNext, std::memory_order_relaxed);
+	}
+
+	void IdRegistry::ResetAfterMove()
+	{
+		for (u32 i = 0; i < InlineBlocks; ++i)
+		{
+			inlineEntries[i].store(nullptr, std::memory_order_relaxed);
+		}
+		directory.store(nullptr, std::memory_order_relaxed);
+		nextIndex.store(0, std::memory_order_relaxed);
+		for (LiveShard& shard : liveShards)
+		{
+			shard.value.store(0, std::memory_order_relaxed);
+		}
+		instanceId = NextInstanceId();
+		ScopedLock lock{mutex};
+		available.Clear(Shrink::No);
+		deferredRemovals.Clear(Shrink::No);
+	}
+
+	IdRegistry::IdRegistry(IdRegistry&& other)
+	    : arena{other.arena}, instanceId{NextInstanceId()}, available{*arena}, deferredRemovals{*arena}
+	{
+		CopyFromSnapshot(other);
+		other.ResetAfterMove();
+	}
+
 	IdRegistry::IdRegistry(const IdRegistry& other)
-	    : entities{*other.arena}
-	    , available{*other.arena}
-	    , deferredRemovals{*other.arena}
-	    , arena{other.arena}
+	    : arena{other.arena}, instanceId{NextInstanceId()}, available{*arena}, deferredRemovals{*arena}
 	{
-		std::shared_lock lock{other.mutex};
-		entities         = other.entities;
-		available        = other.available;
-		deferredRemovals = other.deferredRemovals;
+		CopyFromSnapshot(other);
 	}
+
 	IdRegistry& IdRegistry::operator=(IdRegistry&& other)
 	{
 		if (this != &other)
 		{
-			std::unique_lock lock{other.mutex};
-			arena            = other.arena;
-			entities         = Move(other.entities);
-			available        = Move(other.available);
-			deferredRemovals = Move(other.deferredRemovals);
+			ResetAfterMove();
+			CopyFromSnapshot(other);
+			other.ResetAfterMove();
 		}
 		return *this;
 	}
+
 	IdRegistry& IdRegistry::operator=(const IdRegistry& other)
 	{
 		if (this != &other)
 		{
-			std::shared_lock lock{other.mutex};
-			arena            = other.arena;
-			entities         = other.entities;
-			available        = other.available;
-			deferredRemovals = other.deferredRemovals;
+			ResetAfterMove();
+			CopyFromSnapshot(other);
 		}
 		return *this;
 	}
 
 	Id IdRegistry::Create()
 	{
-		Id id;
-		Create(id);
-		return id;
+		return CreateOne();
 	}
 
 	void IdRegistry::Create(TView<Id> newIds)
 	{
-		std::unique_lock lock{mutex};
-		const i32 nRecicled = Min(newIds.Size(), available.Size());
-		if (nRecicled > 0)
+		TlsCache& cache = CacheFor(instanceId);
+		BlockCache blockCache;
+		u32 created = 0;
+		for (Id& newId : newIds)
 		{
-			const i32 firstRecycled = available.Size() - nRecicled;
-			for (i32 i = 0; i < nRecicled; ++i)
-			{
-				const Index index = available[firstRecycled + i];
-				auto& id          = entities[i32(index)];
-				id = MakeId(index, id.GetVersion());    // Set entity index to mark it as valid
-				newIds[i] = id;
-			}
-			available.RemoveLast(nRecicled);
-			newIds = newIds.LastUnsafe(newIds.Size() - nRecicled);
+			newId = CreateOneRaw(cache, blockCache);
+			created += newId != NoId ? 1u : 0u;
 		}
-
-		// Remaining entities
-		const i32 firstIndex = entities.Size();
-		for (i32 i = 0; i < newIds.Size(); ++i)
+		if (created > 0)
 		{
-			newIds[i] = MakeId(firstIndex + i, 0);
+			liveShards[ThreadShard()].value.fetch_add(created, std::memory_order_relaxed);
 		}
-		entities.Append(newIds);
 	}
 
 	bool IdRegistry::RemoveInstant(TView<const Id> ids)
 	{
-		std::unique_lock lock{mutex};
-		available.ReserveMore(ids.Size());
-		const u32 lastAvailable = available.Size();
-		for (Id id : ids)
+		BlockCache blockCache;
+		u32 removed = 0;
+		for (const Id id : ids)
 		{
-			const Index index = id.GetIndex();
-			if (entities.IsValidIndex(index))
-			{
-				Id& storedId = entities[i32(index)];
-				if (id == storedId)
-				{
-					// Increase version and reset index to invalidate current entity
-					storedId = MakeId(Id::indexMask, storedId.GetVersion() + 1u);
-					available.Add(index);
-				}
-			}
+			removed += TransitionRemove(id, false, blockCache) ? 1u : 0u;
 		}
-		return (available.Size() - lastAvailable) > 0;
+		if (removed > 0)
+		{
+			liveShards[ThreadShard()].value.fetch_sub(removed, std::memory_order_relaxed);
+		}
+		return removed > 0;
 	}
 
 	bool IdRegistry::Remove(TView<const Id> ids)
 	{
-		std::unique_lock lock{mutex};
-		deferredRemovals.ReserveMore(ids.Size());
-		const u32 lastPending = deferredRemovals.Size();
-		for (Id id : ids)
+		BlockCache blockCache;
+		u32 removed = 0;
+		for (const Id id : ids)
 		{
-			const Index index = id.GetIndex();
-			if (entities.IsValidIndex(index))
-			{
-				Id& storedId = entities[index];
-				if (id == storedId)
-				{
-					deferredRemovals.AddSorted(storedId);
-					// Increase version and reset index to invalidate current entity
-					storedId = MakeId(Id::indexMask, storedId.GetVersion() + 1u);
-				}
-			}
+			removed += TransitionRemove(id, true, blockCache) ? 1u : 0u;
 		}
-		return (deferredRemovals.Size() - lastPending) > 0;
+		if (removed > 0)
+		{
+			liveShards[ThreadShard()].value.fetch_sub(removed, std::memory_order_relaxed);
+		}
+		return removed > 0;
 	}
 
 	bool IdRegistry::FlushDeferredRemovals()
 	{
-		if (deferredRemovals.Size() > 0)
+		TArray<Id> pending{*arena};
 		{
-			std::unique_lock lock{mutex};
-			available.ReserveMore(deferredRemovals.Size());
-			for (Id id : deferredRemovals)
+			ScopedLock lock{mutex};
+			if (deferredRemovals.IsEmpty())
 			{
-				available.Add(id.GetIndex());
+				return false;
 			}
+			pending = deferredRemovals;
 			deferredRemovals.Clear(Shrink::No);
-			return true;
 		}
-		return false;
-	}
-
-	bool IdRegistry::IsValid(Id id) const
-	{
-		std::shared_lock lock{mutex};
-		const Index index = id.GetIndex();
-		return entities.IsValidIndex(index) && entities[p::i32(index)] == id;
-	}
-
-	bool IdRegistry::WasRemoved(Id id) const
-	{
-		std::shared_lock lock{mutex};
-		const Index index = id.GetIndex();
-		return entities.IsValidIndex(index)
-		    && entities[p::i32(index)].GetVersion() > id.GetVersion();
-	}
-
-	TOptional<IdRegistry::Version> IdRegistry::GetValidVersion(IdRegistry::Index idx) const
-	{
-		std::shared_lock lock{mutex};
-		if (entities.IsValidIndex(idx))
+		for (const Id id : pending)
 		{
-			// Removed slots store an invalid index and must not resolve to a version.
-			const Id stored = entities[p::i32(idx)];
-			if (stored.GetIndex() == idx)
+			if (VersionOf(LoadWord(id.GetIndex())) < RetireVersion)
 			{
-				return stored.GetVersion();
+				PushFreeLocal(id.GetIndex());
 			}
 		}
-		return TOptional<Version>{};
+		return true;
 	}
 
-	u32 IdRegistry::Size() const
-	{
-		std::shared_lock lock{mutex};
-		return entities.Size() - available.Size() - deferredRemovals.Size();
-	}
-
+	
+	
+	
+	
 
 	void EntityReader::SerializeEntities(
 	    TArray<Id>& entities, TFunction<void(EntityReader&)> onReadPools)

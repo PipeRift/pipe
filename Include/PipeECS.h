@@ -13,7 +13,10 @@
 #include "PipePlatform.h"
 #include "PipeReflect.h"
 
-#include <shared_mutex>
+#include "Pipe/Core/SpinLock.h"
+
+#include <atomic>
+#include <mutex>
 
 
 namespace p
@@ -116,8 +119,7 @@ namespace p
 		}
 		constexpr Version GetVersion() const
 		{
-			constexpr auto mask = versionMask << indexShift;
-			return (value & mask) >> indexShift;
+			return Version((value >> indexShift) & Value(versionMask));
 		}
 	};
 
@@ -291,29 +293,148 @@ namespace p
 	// COMPONENTS
 	//
 #pragma region Id Register
-	/** IdRegistry tracks the existance and versioning of ids. Used internally by the ECS
-	 * context */
+	/**
+	 * Tracks the existence and versioning of ids.
+	 *
+	 * Slots are atomic parity words (even = free, odd = live), so reads are
+	 * lock-free. A spin lock only serializes growth, the free list and deferred
+	 * removals.
+	 */
 	struct P_API IdRegistry
 	{
 		using Index   = Id::Index;
 		using Version = Id::Version;
 
 	private:
-		TArray<Id> entities;
-		TArray<Index> available;
-		TArray<Id> deferredRemovals;    // List of ids that are invalid but not removed yet.
+		// Live versions stay below this bound; a slot reaching it retires
+		// permanently instead of wrapping onto an issued version.
+		static constexpr Version RetireVersion =
+		    Id::versionMask < Version(0x7FFFFFFFu) ? Id::versionMask : Version(0x7FFFFFFFu);
+
+		static constexpr u32 BlockSlots   = 65536;
+		static constexpr u32 InlineBlocks = 64;    // blocks covered by the inline directory
+
+		struct Block
+		{
+			alignas(64) std::atomic<u32> slots[BlockSlots];
+		};
+
+		struct Directory
+		{
+			std::atomic<Block*>* entries = nullptr;
+			u32 capacity                 = 0;
+		};
+
+		struct TlsCache;
 
 		Arena* arena = nullptr;
+		u64 instanceId;
+		std::atomic<Block*> inlineEntries[InlineBlocks];
+		std::atomic<Directory*> directory{nullptr};    // overflow blocks past the inline prefix
+		std::atomic<u32> nextIndex{0};
+		struct alignas(64) LiveShard
+		{
+			std::atomic<u32> value{0};
+		};
+		LiveShard liveShards[16];
+		TArray<Index> available;
+		TArray<Id> deferredRemovals;    // List of ids that are invalid but not removed yet.
+		mutable SpinLock mutex;
 
-		// Support for multi-threaded entity creation and removal
-		mutable std::shared_mutex mutex;
+		static u64 NextInstanceId();
+		static constexpr u32 PackFree(Version version)
+		{
+			return u32(version) << 1;
+		}
+		static constexpr u32 PackLive(Version version)
+		{
+			return (u32(version) << 1) | 1u;
+		}
+		static constexpr bool IsLive(u32 w)
+		{
+			return (w & 1u) != 0;
+		}
+		static constexpr Version VersionOf(u32 w)
+		{
+			return Version(w >> 1);
+		}
 
+		/** Last-block hint reused across a batch of index operations. */
+		struct BlockCache
+		{
+			const IdRegistry* owner = nullptr;
+			u64 instance            = 0;
+			Block* block            = nullptr;
+			u32 blockIndex          = 0xFFFFFFFFu;
+
+			Block* Find(const IdRegistry& registry, Index index);
+			Block* Get(IdRegistry& registry, Index index);
+		};
+
+		Directory* AllocDirectory(u32 capacity);
+		Block* AllocBlock();
+		Block* LoadBlock(Index index) const
+		{
+			const u32 b = index / BlockSlots;
+			if (b < InlineBlocks)
+			{
+				return inlineEntries[b].load(std::memory_order_acquire);
+			}
+			Directory* dir = directory.load(std::memory_order_acquire);
+			const u32 ob   = b - InlineBlocks;
+			return dir && ob < dir->capacity ? dir->entries[ob].load(std::memory_order_acquire)
+			                                  : nullptr;
+		}
+		Block* LoadBlockCached(Index index) const
+		{
+			// Blocks never move, so the last block can be cached per thread.
+			thread_local const IdRegistry* cachedOwner = nullptr;
+			thread_local u64 cachedInstance            = 0;
+			thread_local Block* cachedBlock            = nullptr;
+			thread_local u32 cachedBlockIndex          = 0xFFFFFFFFu;
+
+			const u32 blockIndex = index / BlockSlots;
+			if (cachedBlock && cachedOwner == this && cachedInstance == instanceId
+			    && cachedBlockIndex == blockIndex)
+			{
+				return cachedBlock;
+			}
+			Block* block     = LoadBlock(index);
+			cachedOwner      = this;
+			cachedInstance   = instanceId;
+			cachedBlockIndex = blockIndex;
+			cachedBlock      = block;
+			return block;
+		}
+		u32 LoadWord(Index index) const
+		{
+			const Block* block = LoadBlockCached(index);
+			return block ? block->slots[index % BlockSlots].load(std::memory_order_acquire)
+			             : PackFree(RetireVersion);
+		}
+		static u32 ThreadShard();
+		Block* EnsureBlock(Index index);
+		Id Claim(Index index, BlockCache& cache);
+		/** Claims an index that this thread exclusively owns (never published). */
+		Id ClaimFresh(Index index, BlockCache& cache);
+		Id CreateOne();
+		Id CreateOneRaw(TlsCache& cache, BlockCache& blockCache);
+		bool TransitionRemove(Id id, bool deferred);
+		bool TransitionRemove(Id id, bool deferred, BlockCache& blockCache);
+		TlsCache& CacheFor(u64 id) const;
+		void PushFreeLocal(Index index);
+		void CopyFromSnapshot(const IdRegistry& other);
+		void ResetAfterMove();
 
 	public:
-
 		IdRegistry(Arena& arena = GetCurrentArena())
-		    : entities{arena}, available{arena}, deferredRemovals{arena}, arena{&arena}
-		{}
+		    : arena{&arena}, instanceId{NextInstanceId()}, available{arena}, deferredRemovals{arena}
+		{
+			for (u32 i = 0; i < InlineBlocks; ++i)
+			{
+				inlineEntries[i].store(nullptr, std::memory_order_relaxed);
+			}
+		}
 		IdRegistry(IdRegistry&& other);
 		IdRegistry(const IdRegistry& other);
 		IdRegistry& operator=(IdRegistry&& other);
@@ -329,14 +450,77 @@ namespace p
 		{
 			return deferredRemovals;
 		}
-		bool IsValid(Id id) const;
-		bool WasRemoved(Id id) const;
-		TOptional<Version> GetValidVersion(Index idx) const;
+		bool IsValid(Id id) const
+		{
+			const Version version = id.GetVersion();
+			return version < RetireVersion && LoadWord(id.GetIndex()) == PackLive(version);
+		}
+		bool WasRemoved(Id id) const
+		{
+			const Block* block = LoadBlockCached(id.GetIndex());
+			return block != nullptr
+			    && VersionOf(block->slots[id.GetIndex() % BlockSlots].load(
+			           std::memory_order_acquire))
+			           > id.GetVersion();
+		}
+		TOptional<Version> GetValidVersion(Index idx) const
+		{
+			const u32 w = LoadWord(idx);
+			return IsLive(w) ? TOptional<Version>(VersionOf(w)) : TOptional<Version>{};
+		}
 
-		u32 Size() const;
+		u32 Size() const
+		{
+			u32 total = 0;
+			for (const LiveShard& shard : liveShards)
+			{
+				total += shard.value.load(std::memory_order_relaxed);
+			}
+			return total;
+		}
 
 		template<typename Callback>
-		void Each(Callback cb) const;
+		void Each(Callback cb) const
+		{
+			for (u32 b = 0; b < InlineBlocks; ++b)
+			{
+				Block* block = inlineEntries[b].load(std::memory_order_acquire);
+				if (!block)
+				{
+					continue;
+				}
+				for (u32 i = 0; i < BlockSlots; ++i)
+				{
+					const u32 w = block->slots[i].load(std::memory_order_acquire);
+					if (IsLive(w))
+					{
+						cb(MakeId(Index(b * BlockSlots + i), VersionOf(w)));
+					}
+				}
+			}
+			Directory* dir = directory.load(std::memory_order_acquire);
+			if (!dir)
+			{
+				return;
+			}
+			for (u32 o = 0; o < dir->capacity; ++o)
+			{
+				Block* block = dir->entries[o].load(std::memory_order_acquire);
+				if (!block)
+				{
+					continue;
+				}
+				const u32 base = (InlineBlocks + o) * BlockSlots;
+				for (u32 i = 0; i < BlockSlots; ++i)
+				{
+					const u32 w = block->slots[i].load(std::memory_order_acquire);
+					if (IsLive(w))
+					{
+						cb(MakeId(Index(base + i), VersionOf(w)));
+					}
+				}
+			}
+		}
 	};
 #pragma endregion Id Register
 
@@ -2650,30 +2834,6 @@ namespace p
 // DEFINITIONS
 //
 #pragma region Definitions
-
-	template<typename Callback>
-	void IdRegistry::Each(Callback cb) const
-	{
-		if (available.IsEmpty() && deferredRemovals.IsEmpty())
-		{
-			for (i32 i = 0; i < entities.Size(); ++i)
-			{
-				cb(entities[i]);
-			}
-		}
-		else
-		{
-			for (i32 i = 0; i < entities.Size(); ++i)
-			{
-				const Id id = entities[i];
-				if (id.GetIndex() == i)
-				{
-					cb(id);
-				}
-			}
-		}
-	}
-
 
 	template<typename T>
 	inline void EntityReader::SerializePool()
