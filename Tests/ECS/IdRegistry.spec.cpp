@@ -3,6 +3,9 @@
 #include <PipeECS.h>
 #include <PipeTest.h>
 
+#include <thread>
+#include <vector>
+
 
 using namespace p;
 
@@ -193,6 +196,54 @@ P_SPEC("ECS.IdRegistry", []()
 		Expect(IdFromString("garbage", &ctx)).ToEqual(NoId);
 		Expect(IdFromString("1:", nullptr)).ToEqual(NoId);
 		Expect(IdFromString(":2", nullptr)).ToEqual(NoId);
+	});
+
+	It("CanCreateAndRemoveFromMultipleThreads", []()
+	{
+		IdRegistry ids;
+		constexpr i32 PerThread = 512;
+		std::vector<std::vector<Id>> created(4);
+		std::vector<std::thread> threads;
+		for (i32 t = 0; t < 4; ++t)
+		{
+			threads.emplace_back([&ids, &created, t]
+			{
+				created[size_t(t)].reserve(PerThread);
+				for (i32 i = 0; i < PerThread; ++i)
+				{
+					created[size_t(t)].push_back(ids.Create());
+				}
+			});
+		}
+		for (auto& thread : threads)
+		{
+			thread.join();
+		}
+		Expect(ids.Size()).ToEqual(4u * u32(PerThread));
+		for (const auto& threadIds : created)
+		{
+			for (const Id id : threadIds)
+			{
+				Expect(ids.IsValid(id)).ToBeTrue();
+			}
+		}
+
+		threads.clear();
+		for (i32 t = 0; t < 4; ++t)
+		{
+			threads.emplace_back([&ids, &created, t]
+			{
+				for (const Id id : created[size_t(t)])
+				{
+					ids.RemoveInstant(id);
+				}
+			});
+		}
+		for (auto& thread : threads)
+		{
+			thread.join();
+		}
+		Expect(ids.Size()).ToEqual(0u);
 	});
 
 	It("FormatsAndRoundtripsIdToString", []()

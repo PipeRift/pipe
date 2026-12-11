@@ -6,7 +6,7 @@
 
 
 #ifndef P_ID_IS_64BIT
-	#define P_ID_IS_64BIT 0
+	#define P_ID_IS_64BIT 1
 #endif
 
 
