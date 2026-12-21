@@ -28,6 +28,7 @@ namespace p
 		static StringView GetUserPath();
 		static StringView GetUserTempPath();
 		static StringView GetUserHomePath();
+		static StringView GetUserDownloadsPath();
 		static StringView GetUserSettingsPath();
 		static StringView GetAppSettingsPath();
 
@@ -41,6 +42,14 @@ namespace p
 			return false;
 		}
 		static void ShowFolder(StringView path);
+
+		/** Opens a URL in the system default browser/handler. */
+		static bool OpenUrl(StringView url);
+		/**
+		 * Registers this executable as the handler for a URI scheme (e.g. "myprogram").
+		 * Uses the current executable when `executable` is empty.
+		 */
+		static bool RegisterLinkProtocol(StringView scheme, StringView executable = {});
 	};
 
 
@@ -55,6 +64,7 @@ namespace p
 
 		static StringView GetUserPath();
 		static StringView GetUserTempPath();
+		static StringView GetUserDownloadsPath();
 		static StringView GetUserSettingsPath();
 		static StringView GetAppSettingsPath();
 
@@ -62,6 +72,9 @@ namespace p
 		static bool SetCurrentPath(StringView path);
 
 		static void ShowFolder(StringView path);
+
+		static bool OpenUrl(StringView url);
+		static bool RegisterLinkProtocol(StringView scheme, StringView executable = {});
 	};
 	using PlatformPaths = WindowsPlatformPaths;
 
@@ -80,6 +93,7 @@ namespace p
 		static StringView GetUserPath();
 		static StringView GetUserTempPath();
 		static StringView GetUserHomePath();
+		static StringView GetUserDownloadsPath();
 		static StringView GetUserSettingsPath();
 		static StringView GetAppSettingsPath();
 
@@ -87,6 +101,9 @@ namespace p
 		static bool SetCurrentPath(StringView path);
 
 		static void ShowFolder(StringView path);
+
+		static bool OpenUrl(StringView url);
+		static bool RegisterLinkProtocol(StringView scheme, StringView executable = {});
 	};
 	using PlatformPaths = LinuxPlatformPaths;
 
@@ -105,6 +122,7 @@ namespace p
 		static StringView GetUserPath();
 		static StringView GetUserTempPath();
 		static StringView GetUserHomePath();
+		static StringView GetUserDownloadsPath();
 		static StringView GetUserSettingsPath();
 		static StringView GetAppSettingsPath();
 
@@ -112,6 +130,9 @@ namespace p
 		static bool SetCurrentPath(StringView path);
 
 		static void ShowFolder(StringView path);
+
+		static bool OpenUrl(StringView url);
+		static bool RegisterLinkProtocol(StringView scheme, StringView executable = {});
 	};
 	using PlatformPaths = MacPlatformPaths;
 #else
