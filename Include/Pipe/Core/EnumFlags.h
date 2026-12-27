@@ -99,8 +99,12 @@ namespace p
 	}
 }    // namespace p
 
-#define P_DEFINE_FLAG_OPERATORS(Type)                       \
-	constexpr p::UnderlyingType<Type> operator*(Type value) \
+#define P_DEFINE_FLAG_OPERATORS(Type)                              \
+	constexpr bool PipeFlagEnumTag(Type*) noexcept                 \
+	{                                                              \
+		return true;                                               \
+	}                                                              \
+	constexpr p::UnderlyingType<Type> operator*(Type value)         \
 	{                                                       \
 		return static_cast<p::UnderlyingType<Type>>(value); \
 	}                                                       \

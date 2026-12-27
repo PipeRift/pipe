@@ -132,9 +132,23 @@ namespace p
 	}
 
 	template<typename T>
+	consteval bool HasFlagEnumTag()
+	{
+		using D = std::remove_cv_t<T>;
+		return requires(D* ptr) { PipeFlagEnumTag(ptr); };
+	}
+
+	template<typename T>
 	void Read(Reader& r, T& val) requires(IsEnum<T>)
 	{
-		if constexpr (GetEnumSize<T>() > 0)
+		if constexpr (HasFlagEnumTag<T>())
+		{
+			using U = UnderlyingType<std::remove_cv_t<T>>;
+			U raw = static_cast<U>(val);
+			r.Serialize(raw);
+			val = static_cast<T>(raw);
+		}
+		else if constexpr (GetEnumSize<T>() > 0)
 		{
 			StringView typeStr;
 			r.Serialize(typeStr);
@@ -147,7 +161,12 @@ namespace p
 	template<typename T>
 	void Write(Writer& w, T& val) requires IsEnum<T>
 	{
-		if constexpr (GetEnumSize<T>() > 0)
+		if constexpr (HasFlagEnumTag<T>())
+		{
+			using U = UnderlyingType<std::remove_cv_t<T>>;
+			w.Serialize(static_cast<U>(val));
+		}
+		else if constexpr (GetEnumSize<T>() > 0)
 		{
 			// Might not be necessary to cache string since enum name is static
 			w.PushAddFlags(FF_W_CacheStringValues);
